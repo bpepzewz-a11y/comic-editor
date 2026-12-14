@@ -264,11 +264,47 @@ const images=new Map(), stack=$('#stack'), panel=$('#panel'), titleField=$('#tit
 let project, index=0, layer=-1, tab='style', back=[], forward=[], group=null, drag=null, replaceAt=-1, busy=false
 const current=()=>project.blocks[index]
 const target=()=>tab==='page'?null:tab==='gap'?(current()?.gap.kind==='space'?current().gap.words:null):current()?.type==='para'?current().words:current()?.items[layer]
-const blank=()=>({version:1,title:'',bg:'#1f1f1f',showTitle:false,blocks:[]})
+const blank=(styles={})=>({version:1,title:'',bg:'#1f1f1f',showTitle:false,blocks:[],styles:clone(styles)})
 const textStyle=(kind,text='')=>{
  const light=['note','bubble'].includes(kind),cap=kind==='caption'
  return {kind,text,size:kind==='note'?24:28,color:light?'#202333':'#ffffff',weight:light||cap?700:400,align:kind==='note'?'left':'center',
  bg:light?'#ffffff':'#000000',opacity:light?100:cap?54:0,wide:55,tail:'lb',x:cap?0:kind==='note'?5:58,y:cap?92:kind==='note'?8:24}
+}
+// 每种文字只保留最近一次调整的格式。正文和坐标由新文字自己决定。
+// 样式随作品一起保存，撤销、恢复草稿和导入导出共用同一份记忆。
+function formatOf({size,color,weight,align,bg,opacity,wide,tail}){
+ return {size,color,weight,align,bg,opacity,wide,tail}
+}
+function rememberFormat(w){
+ project.styles[w.kind]=formatOf(w)
+}
+function newWords(kind,text=''){
+ const w=textStyle(kind,text)
+ if(kind==='para'||kind==='bridge')w.color=ink(project.bg)
+ return {...w,...project.styles[kind]}
+}
+function readFormats(p){
+ const styles={}
+ if(p.styles===undefined){
+  // 旧版没有记录编辑时间。每类沿用按排版顺序最后一次出现的样式。
+  for(const b of p.blocks){
+   if(b.gap.kind==='space')styles.bridge=formatOf(b.gap.words)
+   for(const w of b.type==='image'?b.items:[b.words])styles[w.kind]=formatOf(w)
+  }
+ }else{
+  check(p.styles!==null&&typeof p.styles==='object'&&!Array.isArray(p.styles))
+  for(const [kind,raw] of Object.entries(p.styles)){
+   check(Object.keys(names).includes(kind)&&raw!==null&&typeof raw==='object')
+   const fmt=formatOf(raw)
+   validWords({...textStyle(kind),...fmt},[kind])
+   styles[kind]=fmt
+  }
+ }
+ p.styles=styles
+ for(const {gap} of p.blocks){
+  if(gap.kind==='space'||gap.words.text)gap.hasBridge=true
+ }
+ return p
 }
 const seam=()=>({kind:'slim',words:textStyle('bridge')})
 const picture=id=>({type:'image',id,items:[],gap:seam()})
@@ -395,7 +431,7 @@ function choices(key,label,options){
 function options(obj,value){return Object.entries(obj).map(([v,n])=>'<option value="'+v+'" '+(v==value?'selected':'')+'>'+enc(n)+'</option>').join('')}
 function inspector(){
  const b=current(),w=target()
- if(tab==='page')return '<div class="cols"><div><h2>文章标题</h2><input class="box" aria-label="文章标题" data-key="title" placeholder="未命名作品" value="'+enc(project.title)+'"><label class="field"><span>在正文上方显示标题</span><input type="checkbox" aria-label="在正文上方显示标题" data-key="showTitle" '+(project.showTitle?'checked':'')+'></label>'+paint('bg','页面背景')+'<div id="mini"></div></div><div><hr><h2>作品管理</h2><p class="help">共 '+project.blocks.length+' 个块。图片只在本机处理。浏览器可能清理草稿，请定期导出备份。</p><button class="outline wide" data-a="new">'+icon('plus')+'新建空白作品</button><button class="outline wide" data-a="demo">载入示例</button><p class="help">导出的网页可以离线阅读，也可以用「打开」继续编辑。间距和叠压效果请在预览中查看。</p></div></div>'
+ if(tab==='page')return '<div class="cols"><div><h2>文章标题</h2><input class="box" aria-label="文章标题" data-key="title" placeholder="未命名作品" value="'+enc(project.title)+'"><label class="field"><span>在正文上方显示标题</span><input type="checkbox" aria-label="在正文上方显示标题" data-key="showTitle" '+(project.showTitle?'checked':'')+'></label>'+paint('bg','页面背景')+'<div id="mini"></div></div><div><hr><h2>作品管理</h2><p class="help">样式记忆已开启。每类文字单独记忆，新建空白作品也会沿用。</p><p class="help">共 '+project.blocks.length+' 个块。图片只在本机处理。浏览器可能清理草稿，请定期导出备份。</p><button class="outline wide" data-a="new">'+icon('plus')+'新建空白作品</button><button class="outline wide" data-a="demo">载入示例</button><p class="help">导出的网页可以离线阅读，也可以用「打开」继续编辑。间距和叠压效果请在预览中查看。</p></div></div>'
  let top=''
  if(tab==='gap'){
   top='<h2>'+icon('gap')+'块间距 · '+index+' 与 '+(index+1)+'</h2><div class="grid">'+Object.entries(gaps).map(([v,s])=>'<button data-gap="'+v+'" class="'+(b.gap.kind===v?'on':'')+'">'+s+'</button>').join('')+'</div><p class="help">'+({slim:'用页面背景色隔开 6 像素。',join:'前后两块无缝相接。',space:'留白中可以写一两句转场文字。',over:'前一块偏左，后一块向右上叠压。'})[b.gap.kind]+'<button data-a="preview">预览效果</button></p><div id="mini"></div>'
@@ -412,7 +448,7 @@ function inspector(){
  choices('align','对齐',{left:'左对齐',center:'居中',right:'右对齐'})+'</div><div><hr><h2>文字背景</h2>'+paint('bg','背景颜色')+range('opacity','不透明度',0,100,'%')+
  (photo&&w.kind!=='caption'?range('wide','最大宽度',15,100,'%'):'')+
  (w.kind==='bubble'?'<label class="field"><span>尾巴方向</span><select data-key="tail">'+options(tails,w.tail)+'</select></label>':'')+
- (photo?layers(b):'')+'</div></div>'
+ (photo?layers(b):'')+'<p class="help">下次添加'+names[w.kind]+'时，会沿用上次调整的样式。</p></div></div>'
 }
 function layers(b){
  return b.items.length?'<hr><label class="field"><span>图上文字</span><select id="layers">'+(layer<0?'<option value="-1">选择文字</option>':'')+options(b.items.map((t,i)=>(i+1)+' · '+names[t.kind]+' '+t.text.slice(0,15)),layer)+'</select></label>':''
@@ -476,7 +512,10 @@ function fieldChange(e){
  if(obj[k]===val)return
  checkpoint(k);obj[k]=val
  if(tab==='page'){stack.style.setProperty('--page',project.bg);mini()}
- else repaint()
+ else{
+  if(k!=='text')rememberFormat(obj)
+  repaint()
+ }
  changed()
 }
 document.addEventListener('input',fieldChange)
@@ -489,7 +528,7 @@ function addWords(kind){
  const b=current()
  if(b?.type!=='image')return
  checkpoint()
- const w=textStyle(kind,kind==='bubble'?'输入对话':kind==='caption'?'输入字幕':'输入旁白')
+ const w=newWords(kind,kind==='bubble'?'输入对话':kind==='caption'?'输入字幕':'输入旁白')
  const n=b.items.filter(t=>t.kind===kind).length
  if(n)w.y=kind==='caption'?92-18*(n%5):10+(n*23)%75
  b.items.push(w);tab='style';layer=b.items.length-1
@@ -519,12 +558,12 @@ function action(a,i){
   case 'exit':return exitPreview()
   case 'page':return select(index,layer,'page')
   case 'style':return select(index,layer,tab==='gap'?'gap':'style')
-  case 'new':if(approve())load(blank());return
+  case 'new':if(approve())load(blank(project.styles));return
   case 'demo':if(approve())load(demo());return
   case 'image':case 'append':return pick(-1,a==='append')
   case 'replace':return pick(i)
   case 'para':case 'appendText':
-   insert([{type:'para',words:{...textStyle('para','在这里写下文字。'),color:ink(project.bg)},gap:seam()}],a==='appendText');return editText()
+   insert([{type:'para',words:newWords('para','在这里写下文字。'),gap:seam()}],a==='appendText');return editText()
   case 'caption':case 'bubble':case 'note':return addWords(a)
   case 'gap':return select(i,-1,'gap')
   case 'clear':checkpoint();b.gap.words.text='';break
@@ -552,11 +591,19 @@ document.addEventListener('click',e=>{
   group=null
   if(btn.dataset.set){
    const key=btn.dataset.set;checkpoint()
-   target()[key]=key==='weight'?Number(btn.dataset.val):btn.dataset.val
+   const w=target()
+   w[key]=key==='weight'?Number(btn.dataset.val):btn.dataset.val
+   rememberFormat(w)
    btn.parentNode.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b===btn));repaint();changed()
   }else if(btn.dataset.gap){
-   checkpoint();current().gap.kind=btn.dataset.gap
-   if(!current().gap.words.text&&current().gap.words.color==='#ffffff')current().gap.words.color=ink(project.bg)
+   checkpoint()
+   const gap=current().gap
+   gap.kind=btn.dataset.gap
+   // 图片可能很早就已插入。第一次启用转场时再取最新样式，切换间距不改已有转场。
+   if(gap.kind==='space'&&!gap.hasBridge){
+    gap.words=newWords('bridge')
+    gap.hasBridge=true
+   }
    refresh();changed()
   }else action(btn.dataset.a,i)
  }else if(p&&!t.closest('.float')){
@@ -864,6 +911,7 @@ async function parseFile(html){
  const marker='<script id="project" type="application/json">',i=html.lastIndexOf(marker),j=html.indexOf('<\/script>',i)
  check(i>=0&&j>i)
  const p=JSON.parse(html.slice(i+marker.length,j)),ids=validate(p),data=new Map()
+ readFormats(p)
  const re=/<img data-id="([0-9a-f]{32})" src="([^"]+)" alt="">/g
  for(const m of html.matchAll(re)){
   check(ids.has(m[1])&&!data.has(m[1]));checkURL(m[2]);data.set(m[1],m[2])
@@ -919,7 +967,7 @@ async function restore(){
   checkURL(v.result[i]);images.set(id,v.result[i])
  }
  check([...ids].every(id=>images.has(id)));saved=ids
- return d.result
+ return readFormats(d.result)
 }
 function queueSave(){
  dirty=true;revision++;clearTimeout(timer)
