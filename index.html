@@ -188,6 +188,31 @@ select{display:block;appearance:none;-webkit-appearance:none;height:44px;width:1
  main{flex-direction:row}aside{height:auto;width:280px}#desk{padding:0 12px 48px}
  .cols{display:block}.tool{width:100%;padding:2px;justify-content:space-evenly}.tool button{padding:0 3px;font-size:12px;flex-direction:column;gap:0}.tool .sep{display:none}
 }
+dialog{width:min(92vw,540px);max-height:86vh;max-height:86dvh;border:1px solid var(--line);border-radius:22px;padding:0;background:white;color:var(--ink);box-shadow:0 16px 70px #161d4340;overscroll-behavior:contain}
+dialog::backdrop{background:#1b1b3761}
+dialog header{position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;padding:12px 20px;background:white;border-bottom:1px solid var(--line)}
+dialog header h2{font-size:19px;margin:0}
+#libraryBody{padding:18px 22px 22px}
+#libraryBody button{margin:4px 6px 4px 0}
+#libraryBody .help{font-size:14px;margin:6px 0 14px}
+#libraryBody h3{font-size:16px;margin:10px 0}
+#libraryBody strong,.summary,.sources span{overflow-wrap:anywhere}
+#libraryBody .summary{margin-bottom:12px;font-weight:600}
+#libraryBody input{border:1px solid #c3c5d6;border-radius:9px;padding:10px;max-width:82px}
+#libraryBody label{display:inline-block;margin-right:15px}
+#libraryBody .sources{padding-left:24px;margin:8px 0}
+#libraryBody .sources li,.version{padding:9px 0;border-top:1px solid var(--line)}
+#libraryBody .sources button{min-height:38px;padding:0 12px;font-size:14px}
+#libraryBody .chapters{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}
+#libraryBody .sent:after{content:" ✓";color:#26745e}
+dialog[aria-busy] button{pointer-events:none;opacity:.5}
+#out{position:sticky;bottom:0;background:white;overflow-wrap:anywhere;color:#5340b7}
+#out:not(:empty){padding:12px 0;border-top:1px solid var(--line);margin-top:12px}
+.saveFile{display:block;text-align:center;background:#5b46cf;color:white;font-weight:600;text-decoration:none;border-radius:12px;padding:14px 10px}
+.rescue{display:block;color:#5743bd;font-size:15px;padding:12px 0}
+img[data-photo]:not([src]){background:linear-gradient(110deg,#8881,#8882)}
+#failure{max-width:90vw;white-space:normal}
+
 </style>
 </head>
 <body>
@@ -222,6 +247,10 @@ select{display:block;appearance:none;-webkit-appearance:none;height:44px;width:1
 </div>
 <div id="preview" hidden></div><button id="leave" hidden data-a="exit">退出预览</button>
 <div id="notice" hidden role="status"></div><div hidden role="alert" id="failure">无法自动保存，请记得导出</div>
+<dialog id="library" aria-labelledby="libraryTitle">
+<header><h2 id="libraryTitle">作品管理</h2><button data-cmd="close" aria-label="关闭">关闭</button></header>
+<div id="libraryBody"></div>
+</dialog>
 <input type="file" id="pictures" hidden accept="image/jpeg,image/png,image/webp,image/gif,.jpg,.jpeg,.png,.webp,.gif" multiple>
 <input type="file" id="file" hidden accept=".html,.htm,text/html">
 <script>
@@ -338,10 +367,13 @@ function updateUndo(){
  $('[data-a=undo]').disabled=!back.length;$('[data-a=redo]').disabled=!forward.length
 }
 function collect(){
+ if(!images.size)return
  const used=new Set([project,...back.map(s=>s.p),...forward.map(s=>s.p)].flatMap(p=>p.blocks.map(b=>b.id)))
  for(const id of images.keys())if(!used.has(id))images.delete(id)
 }
 function changed(){
+ const node=activePiece()
+ if(node){node.contentKey=null;node.gapKey=null}
  updateUndo();collect();queueSave()
 }
 function ink(bg){return parseInt(bg.slice(1,3),16)*.3+parseInt(bg.slice(3,5),16)*.59+parseInt(bg.slice(5),16)*.11>150?'#181820':'#ffffff'}
@@ -353,37 +385,179 @@ function words(w,l=null){
  const floating=l!==null
  return '<div class="words '+w.kind+(floating?' float '+w.tail:'')+'" style="'+style(w)+'"'+(floating?' data-layer="'+l+'"':'')+'>'+enc(w.text)+'</div>'
 }
+// 编辑器与离线阅读页共用。只激活视口附近的图片，离开时保留原比例。
+function watchPictures(source, remember=()=>{}){
+ const active=new Map(),broken=new WeakSet()
+ let frame=0,working=false,queue=[],suspended=false
+ function schedule(){
+  if(!frame)frame=setTimeout(update,32)
+ }
+ // 用可撤销的本地 URL 呈现，离屏后同时释放引用和播放资源。
+ function objectURL(data){
+  const offset=data.indexOf(',')+1
+  if(!offset||!/^data:image\/(gif|png|jpeg|webp);base64,/.test(data.slice(0,40)))throw Error('无法显示图片')
+  const pieces=[]
+  for(let i=offset;i<data.length;i+=131072){
+   const str=atob(data.slice(i,i+131072)),bytes=new Uint8Array(str.length)
+   for(let j=0;j<str.length;j++)bytes[j]=str.charCodeAt(j)
+   pieces.push(bytes)
+  }
+  return URL.createObjectURL(new Blob(pieces,{type:data.slice(5,data.indexOf(';'))}))
+ }
+ function release(el){
+  const token=active.get(el)
+  active.delete(el)
+  el.onload=el.onerror=null
+  el.removeAttribute('src')
+  if(token?.url)URL.revokeObjectURL(token.url)
+ }
+ async function pump(){
+  if(working)return
+  working=true
+  try{
+   while(queue.length){
+    const el=queue.shift()
+    if(active.has(el)||!el.isConnected||broken.has(el))continue
+    const id=el.dataset.photo,token={}
+    active.set(el,token)
+    try{
+     const src=await source(id)
+     if(active.get(el)!==token||!el.isConnected)continue
+     if(!src)throw Error()
+     el.onload=()=>{
+      if(el.naturalWidth&&el.naturalHeight){
+       const ratio=el.naturalWidth/el.naturalHeight
+       el.style.aspectRatio='auto '+ratio
+       remember(id,ratio);schedule()
+      }
+     }
+     el.onerror=()=>{broken.add(el);el.alt='此图片暂时无法显示';schedule()}
+     token.url=objectURL(src)
+     el.src=token.url
+    }catch{if(active.get(el)===token){broken.add(el);el.alt='此图片暂时无法读取'}}
+   }
+  }finally{working=false}
+ }
+ function update(){
+  frame=0
+  const list=[],desk=document.getElementById('desk'),mini=document.getElementById('panel')
+  const view={top:0,bottom:innerHeight}
+  const box=desk?.getBoundingClientRect(),small=mini?.getBoundingClientRect()
+  if(!suspended)for(const el of document.querySelectorAll('img[data-photo]')){
+   const r=el.getBoundingClientRect()
+   if(!r.width||broken.has(el))continue
+   const area=desk?.contains(el)?box:mini?.contains(el)?small:view
+   const distance=Math.max(area.top-r.bottom,r.top-area.bottom,0)
+   if(distance<200)list.push({el,distance})
+  }
+  list.sort((a,b)=>a.distance-b.distance)
+  // 屏幕中可见的图全部显示，只额外预取最近的两张。
+  let extra=0
+  queue=list.filter(x=>!x.distance||++extra<=2).map(x=>x.el)
+  const wanted=new Set(queue)
+  for(const el of active.keys())if(!wanted.has(el))release(el)
+  pump()
+ }
+ document.addEventListener('scroll',schedule,true)
+ window.addEventListener('resize',schedule)
+ document.addEventListener('visibilitychange',()=>{suspended=document.hidden;schedule()})
+ window.addEventListener('pageshow',()=>{suspended=false;schedule()})
+ schedule()
+ return schedule
+}
+function readStored(id){
+ return new Promise((resolve,reject)=>{
+  if(!db)return reject(Error('无法连接草稿库'))
+  const r=db.transaction('media','readonly').objectStore('media').get(id)
+  r.onsuccess=()=>resolve(r.result)
+  r.onerror=()=>reject(r.error)
+ })
+}
+async function sourceFor(id,assets=images){
+ const obj=assets.get(id)
+ if(obj instanceof Blob)return obj.type.startsWith('image/')?readURL(obj):obj.text()
+ if(typeof obj==='string')return obj
+ return readStored(id)
+}
+const ratios=new Map()
+const updatePhotos=watchPictures(sourceFor,(id,r)=>ratios.set(id,r))
+function pictureHTML(b){
+ const r=ratios.get(b.id)||b.ratio||1.6
+ return '<img data-photo="'+b.id+'" style="aspect-ratio:auto '+r+'" alt="" decoding="async">'
+}
 function sheet(b,i,editing=false,blocks=project.blocks){
  let cls='sheet'
  if(!editing){
-  let over=i>0&&b.gap.kind==='over',next=blocks[i+1]?.gap.kind==='over'
+  const over=i>0&&b.gap.kind==='over',next=blocks[i+1]?.gap.kind==='over'
   if(over||next)cls+=' offset'
   if(over)cls+=' over'
   if(next)cls+=' offsetNext'
  }
- return '<section class="'+cls+'">'+(b.type==='image'?'<img data-id="'+b.id+'" src="'+images.get(b.id)+'" alt="">'+b.items.map(words).join(''):words(b.words))+'</section>'
+ const bg=b.pageBg?' style="--page:'+b.pageBg+'"':''
+ return '<section class="'+cls+'"'+bg+'>'+(b.type==='image'?pictureHTML(b)+b.items.map(words).join(''):words(b.words))+'</section>'
+}
+function heading(p){
+ return p.showTitle&&p.title?'<h1 class="heading" style="color:'+ink(p.bg)+'">'+enc(p.title)+'</h1>':''
+}
+function beforeBlock(b,i,owner=project){
+ const gap=i&&b.gap.kind==='slim'?'<div class="slim"></div>':i&&b.gap.kind==='space'?words(b.gap.words):''
+ const title=b.sectionTitle?heading({showTitle:true,title:b.sectionTitle,bg:b.pageBg||owner.bg}):''
+ return b.pageBg?'<div style="background:'+b.pageBg+'">'+gap+title+'</div>':gap+title
 }
 function article(blocks=project.blocks,showHead=true){
- const head=showHead&&project.showTitle&&project.title?'<h1 class="heading" style="color:'+ink(project.bg)+'">'+enc(project.title)+'</h1>':''
- return '<article class="paper" style="--page:'+project.bg+'">'+head+blocks.map((b,i)=>{
-  const sep=!i?'':b.gap.kind==='slim'?'<div class="slim"></div>':b.gap.kind==='space'?words(b.gap.words):''
-  return sep+sheet(b,i,false,blocks)
- }).join('')+'</article>'
+ return '<article class="paper" style="--page:'+project.bg+'">'+(showHead?heading(project):'')+
+  blocks.map((b,i)=>beforeBlock(b,i)+sheet(b,i,false,blocks)).join('')+'</article>'
 }
+
 function button(a,k,name,disabled=false){
  return '<button class="icon '+(k==='trash'?'danger':'')+'" data-a="'+a+'" title="'+name+'" aria-label="'+name+'" '+(disabled?'disabled':'')+'>'+icon(k)+'</button>'
 }
+// 用图片 ID 或文字块对象复用节点。重排只移动对应的块，不重启其他动图。
+const pieces=new Map()
 function draw(){
+ const blocks=project.blocks
  stack.style.setProperty('--page',project.bg)
- stack.innerHTML=project.blocks.map((b,i)=>{
-  const photo=b.type==='image'
-  const gap=i?'<div class="gap"><button data-a="gap">'+icon('gap')+gaps[b.gap.kind]+(b.gap.kind==='slim'?' · 6px':'')+icon('chevron')+'</button></div>'+
-  (b.gap.kind==='space'?'<div class="paper">'+words(b.gap.words)+'</div>':''):''
-  return '<div class="piece" data-index="'+i+'">'+gap+'<div class="blockbar"><span class="badge">'+icon(photo?'image':'text')+(photo?'图片块':'文字块')+' '+String(i+1).padStart(2,'0')+'</span><div class="grow"></div>'+
-   (photo?button('replace','swap','替换图片')+'<i class="sep"></i>':'')+button('up','up','上移',i===0)+button('down','down','下移',i===project.blocks.length-1)+button('remove','trash','删除块')+'</div>'+sheet(b,i,true)+'</div>'
- }).join('')+(project.blocks.length?'<div class="append"><button class="outline" data-a="append">'+icon('plus')+'添加图片</button><button class="outline" data-a="appendText">'+icon('text')+'添加文字块</button></div>':
+ const used=new Set()
+ for(const [i,b] of blocks.entries()){
+  const photo=b.type==='image',key=photo?b.id:b
+  used.add(key)
+  let node=pieces.get(key)
+  if(!node){
+   node=document.createElement('div')
+   node.className='piece'
+   node.innerHTML='<div class="gapSlot"></div><div class="blockbar"><span class="badge">'+icon(photo?'image':'text')+(photo?'图片块':'文字块')+' <span></span></span><div class="grow"></div>'+
+    (photo?button('replace','swap','替换图片')+'<i class="sep"></i>':'')+button('up','up','上移')+button('down','down','下移')+button('remove','trash','删除块')+'</div>'+sheet(b,i,true)
+   pieces.set(key,node)
+  }
+  if(node.dataset.index!==String(i)){
+   node.dataset.index=i
+   node.querySelector('.badge span').textContent=String(i+1).padStart(2,'0')
+   node.querySelector('[data-a=up]').disabled=!i
+  }
+  node.querySelector('[data-a=down]').disabled=i===blocks.length-1
+  const gap=JSON.stringify([i?b.gap:null,b.sectionTitle,b.pageBg])
+  if(node.gapKey!==gap){
+   node.gapKey=gap
+   node.firstElementChild.innerHTML=(i?'<div class="gap"><button data-a="gap">'+icon('gap')+gaps[b.gap.kind]+(b.gap.kind==='slim'?' · 6px':'')+icon('chevron')+'</button></div>'+
+    (b.gap.kind==='space'?'<div class="paper">'+words(b.gap.words)+'</div>':''):'')+(b.sectionTitle?'<div class="paper" style="background:'+(b.pageBg||project.bg)+'">'+heading({showTitle:true,title:b.sectionTitle,bg:b.pageBg||project.bg})+'</div>':'')
+  }
+  const sheetNode=node.lastElementChild
+  const content=JSON.stringify(photo?b.items:b.words)
+  if(node.contentKey!==content){
+   node.contentKey=content
+   for(const old of sheetNode.querySelectorAll('.words'))old.remove()
+   sheetNode.insertAdjacentHTML('beforeend',photo?b.items.map(words).join(''):words(b.words))
+  }
+  if(stack.children[i]!==node)stack.insertBefore(node,stack.children[i]||null)
+ }
+ for(const [key,node] of pieces)if(!used.has(key)){node.remove();pieces.delete(key)}
+ const tail=stack.querySelector('#blank,.append')
+ if(tail&&!!blocks.length!==tail.classList.contains('append'))tail.remove()
+ if(!stack.querySelector('#blank,.append'))stack.insertAdjacentHTML('beforeend',blocks.length?'<div class="append"><button class="outline" data-a="append">'+icon('plus')+'添加图片</button><button class="outline" data-a="appendText">'+icon('text')+'添加文字块</button></div>':
  '<div id="blank">'+icon('image')+'<h2>从第一张图片开始</h2><p class="help">支持 JPG、PNG、WebP 和 GIF 动图</p><button class="solid" data-a="image">'+icon('plus')+'添加图片</button> <button class="outline" data-a="para">文字块</button></div>')
+ updatePhotos()
 }
+
 function activePiece(){return stack.querySelector('[data-index="'+index+'"]')}
 // iPad 键盘弹出时，把正在编辑的输入框留在可见区域内。
 if(window.visualViewport){
@@ -431,7 +605,7 @@ function choices(key,label,options){
 function options(obj,value){return Object.entries(obj).map(([v,n])=>'<option value="'+v+'" '+(v==value?'selected':'')+'>'+enc(n)+'</option>').join('')}
 function inspector(){
  const b=current(),w=target()
- if(tab==='page')return '<div class="cols"><div><h2>文章标题</h2><input class="box" aria-label="文章标题" data-key="title" placeholder="未命名作品" value="'+enc(project.title)+'"><label class="field"><span>在正文上方显示标题</span><input type="checkbox" aria-label="在正文上方显示标题" data-key="showTitle" '+(project.showTitle?'checked':'')+'></label>'+paint('bg','页面背景')+'<div id="mini"></div></div><div><hr><h2>作品管理</h2><p class="help">样式记忆已开启。每类文字单独记忆，新建空白作品也会沿用。</p><p class="help">共 '+project.blocks.length+' 个块。图片只在本机处理。浏览器可能清理草稿，请定期导出备份。</p><button class="outline wide" data-a="new">'+icon('plus')+'新建空白作品</button><button class="outline wide" data-a="demo">载入示例</button><p class="help">导出的网页可以离线阅读，也可以用「打开」继续编辑。间距和叠压效果请在预览中查看。</p></div></div>'
+ if(tab==='page')return '<div class="cols"><div><h2>文章标题</h2><input class="box" aria-label="文章标题" data-key="title" placeholder="未命名作品" value="'+enc(project.title)+'"><label class="field"><span>在正文上方显示标题</span><input type="checkbox" aria-label="在正文上方显示标题" data-key="showTitle" '+(project.showTitle?'checked':'')+'></label>'+paint('bg','页面背景')+'<div id="mini"></div></div><div><hr><h2>作品管理</h2><button class="outline wide" data-a="history">历史备份</button><button class="outline wide" data-a="merge">合并多个 HTML</button><a class="rescue" href="rescue.html" target="_blank" rel="noopener">紧急恢复 · 不加载图片</a><p class="help">样式记忆已开启。每类文字单独记忆，新建空白作品也会沿用。</p><p class="help">共 '+project.blocks.length+' 个块。图片只在本机处理。浏览器可能清理草稿，请定期导出备份。</p><button class="outline wide" data-a="new">'+icon('plus')+'新建空白作品</button><button class="outline wide" data-a="demo">载入示例</button><p class="help">导出的网页可以离线阅读，也可以用「打开」继续编辑。间距和叠压效果请在预览中查看。</p></div></div>'
  let top=''
  if(tab==='gap'){
   top='<h2>'+icon('gap')+'块间距 · '+index+' 与 '+(index+1)+'</h2><div class="grid">'+Object.entries(gaps).map(([v,s])=>'<button data-gap="'+v+'" class="'+(b.gap.kind===v?'on':'')+'">'+s+'</button>').join('')+'</div><p class="help">'+({slim:'用页面背景色隔开 6 像素。',join:'前后两块无缝相接。',space:'留白中可以写一两句转场文字。',over:'前一块偏左，后一块向右上叠压。'})[b.gap.kind]+'<button data-a="preview">预览效果</button></p><div id="mini"></div>'
@@ -454,6 +628,7 @@ function layers(b){
  return b.items.length?'<hr><label class="field"><span>图上文字</span><select id="layers">'+(layer<0?'<option value="-1">选择文字</option>':'')+options(b.items.map((t,i)=>(i+1)+' · '+names[t.kind]+' '+t.text.slice(0,15)),layer)+'</select></label>':''
 }
 function mini(){
+ updatePhotos()
  const n=$('#mini')
  if(!n)return
  const gap=tab==='gap'
@@ -476,6 +651,7 @@ function inspect(){
  if(panel.querySelector('textarea'))panel.querySelector('textarea').value=target().text
 }
 function repaint(){
+ updatePhotos()
  const w=target(),p=activePiece()
  if(!w||!p)return
  const el=p.querySelector(tab==='gap'?'.bridge':w.kind==='para'?'.para':'[data-layer="'+layer+'"]')
@@ -552,14 +728,16 @@ function action(a,i){
  switch(a){
   case 'undo':return historyStep(back,forward)
   case 'redo':return historyStep(forward,back)
-  case 'open':$('#file').value='';return $('#file').click()
-  case 'export':return download()
+  case 'open':return openMenu()
+  case 'history':openMenu();return runTask(historyMenu)
+  case 'merge':files=[];openMenu();return chooseFiles(true)
+  case 'export':return exportMenu()
   case 'preview':return preview()
   case 'exit':return exitPreview()
   case 'page':return select(index,layer,'page')
   case 'style':return select(index,layer,tab==='gap'?'gap':'style')
-  case 'new':if(approve())load(blank(project.styles));return
-  case 'demo':if(approve())load(demo());return
+  case 'new':return runTask(()=>replaceCurrent(blank(project.styles)))
+  case 'demo':return runTask(()=>replaceCurrent(demo()))
   case 'image':case 'append':return pick(-1,a==='append')
   case 'replace':return pick(i)
   case 'para':case 'appendText':
@@ -570,7 +748,7 @@ function action(a,i){
   case 'deleteText':checkpoint();b.items.splice(layer,1);layer=Math.min(layer,b.items.length-1);break
   case 'remove':
    if(!confirm('要删除第 '+(i+1)+' 个块和其中的文字吗？'))return
-   checkpoint();project.blocks.splice(i,1);index=clamp(i,0,Math.max(0,project.blocks.length-1));layer=-1;tab='style';break
+   forceHistory=true;checkpoint();project.blocks.splice(i,1);index=clamp(i,0,Math.max(0,project.blocks.length-1));layer=-1;tab='style';break
   case 'up':case 'down':{
    const j=i+(a==='up'?-1:1),other=project.blocks[j]
    if(!other)return
@@ -585,7 +763,7 @@ function action(a,i){
  refresh(true);changed()
 }
 document.addEventListener('click',e=>{
- if(busy||!project||drag)return
+ if(busy||!project||drag||modal.contains(e.target))return
  const t=e.target,p=t.closest('.piece'),i=p?Number(p.dataset.index):index,btn=t.closest('button')
  if(btn){
   group=null
@@ -638,6 +816,7 @@ function finishDrag(e){
 }
 for(const k of ['pointerup','pointercancel','lostpointercapture'])stack.addEventListener(k,finishDrag)
 function preview(){
+ updatePhotos()
  if(!project.blocks.length&&!project.showTitle)return toast('请先添加图片或文字')
  $('#preview').style.setProperty('--page',project.bg)
  $('#preview').innerHTML=article()
@@ -647,13 +826,14 @@ function preview(){
  $('#leave').textContent='轻点画面退出预览';clearTimeout(preview.timer);preview.timer=setTimeout(()=>$('#leave').classList.add('fade'),2300)
 }
 function exitPreview(){
+ updatePhotos()
  clearTimeout(preview.timer);$('#preview').hidden=true;$('#preview').replaceChildren()
  $('#editor').hidden=false;$('#leave').hidden=true;$('#failure').hidden=!failed;window.scrollTo(0,0)
 }
 $('#preview').addEventListener('click',exitPreview)
 document.addEventListener('keydown',e=>{
  if(!$('#preview').hidden){if(e.key==='Escape')exitPreview();return}
- if(!project||busy||drag||e.target.matches('input,textarea,select'))return
+ if(modal.open||!project||busy||drag||e.target.matches('input,textarea,select'))return
  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='z'){
   e.preventDefault();action(e.shiftKey?'redo':'undo',index)
  }
@@ -679,11 +859,14 @@ async function importPhoto(file){
  const head=String.fromCharCode(...new Uint8Array(await file.slice(0,32).arrayBuffer()))
  const type=mime(head)
  const blob=file.slice(0,file.size,type)
- if(type==='image/gif'){const src=await readURL(blob);await decode(src);return src}
+ if(type==='image/gif'){
+  check(file.size>=14&&head.length>=10)
+  return blob
+ }
  const url=URL.createObjectURL(blob)
  try{
   const im=await decode(url),ratio=1920/Math.max(im.naturalWidth,im.naturalHeight)
-  if(ratio>=1||type==='image/webp'&&head.slice(12,16)==='VP8X'&&(head.charCodeAt(20)&2))return await readURL(blob)
+  if(ratio>=1||type==='image/webp'&&head.slice(12,16)==='VP8X'&&(head.charCodeAt(20)&2))return blob
   const canvas=document.createElement('canvas')
   try{
    canvas.width=Math.max(1,Math.round(im.naturalWidth*ratio));canvas.height=Math.max(1,Math.round(im.naturalHeight*ratio))
@@ -691,7 +874,7 @@ async function importPhoto(file){
    const out=canvas.toDataURL(type==='image/jpeg'?type:'image/png',.91)
    if(out.startsWith('data:image/')&&out.length<file.size*4/3)return out
   }catch{}finally{canvas.width=canvas.height=1}
-  return await readURL(blob)
+  return blob
  }finally{URL.revokeObjectURL(url)}
 }
 function lock(state){busy=state;$('#editor').inert=state}
@@ -701,16 +884,22 @@ $('#pictures').onchange=async e=>{
  try{
   const rows=[]
   for(const f of files){
-   try{rows.push([uid(),await importPhoto(f)])}catch{}
+   try{const id=uid(),asset=await importPhoto(f)
+    if(asset instanceof Blob&&asset.type==='image/gif'){
+     const header=new Uint8Array(await asset.slice(0,10).arrayBuffer())
+     const r=(header[6]+256*header[7])/(header[8]+256*header[9])
+     if(Number.isFinite(r)&&r>0)ratios.set(id,r)
+    }
+    rows.push([id,asset])}catch{}
   }
   if(!rows.length)return toast('图片无法读取，请选择 JPG、PNG、WebP 或 GIF')
   rows.forEach(([id,src])=>images.set(id,src))
   if(replaceAt>=0){
-   checkpoint();index=replaceAt;current().id=rows[0][0];layer=-1;tab='style';refresh();changed()
+   forceHistory=true;checkpoint();index=replaceAt;current().id=rows[0][0];delete current().ratio;layer=-1;tab='style';refresh();changed()
   }else insert(rows.map(([id])=>picture(id)),!!e.target.dataset.end)
   if(rows.length<files.length)toast('有 '+(files.length-rows.length)+' 张图片无法读取')
   else $('#notice').hidden=true
- }catch{toast('图片导入失败，请尝试较小的文件')}finally{lock(false)}
+ }catch{toast('图片导入失败，请尝试较小的文件')}finally{e.target.value='';lock(false)}
 }
 // 首次使用的两张本地插画。仅绘制示例，绝不把导入的 GIF 画到这里。
 function seaside(dusk){
@@ -863,25 +1052,87 @@ function seaside(dusk){
  g.putImageData(pixels,0,0)
  return c.toDataURL('image/jpeg',.93)
 }
-// 文章中的 img 是每张图片唯一的数据来源，JSON 只保存编号和参数。
-function exportHTML(){
- const meta=JSON.stringify(project).replace(/</g,'\\u003c')
- return '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">'+
- '<meta name="viewport" content="width=device-width, initial-scale=1">'+
- '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'+
- '<title>'+enc(project.title||'未命名作品')+'</title><style>'+$('#paperCSS').textContent+'</style></head>\n'+
- '<body style="background:'+project.bg+'">'+article()+'\n<script id="project" type="application/json">'+meta+'<\/script>\n</body></html>'
+// 生成普通版和按需播放版。两种格式保留同一份可编辑工程和旧版 img 标记。
+function offlineReader(){
+ const media=id=>{
+  const text=document.getElementById('file-'+id).textContent
+  const begin=text.indexOf(' src="')+6
+  return text.slice(begin,text.indexOf('"',begin))
+ }
+ watchPictures(media)
 }
-function download(){
+function ratioFromHeader(src){
+ const data=atob(src.slice(src.indexOf(',')+1,src.indexOf(',')+33))
+ const byte=i=>data.charCodeAt(i)
+ if(data.startsWith('GIF8'))return (byte(6)+256*byte(7))/(byte(8)+256*byte(9))
+ if(data.slice(1,4)==='PNG'){
+  const word=i=>byte(i)*16777216+byte(i+1)*65536+byte(i+2)*256+byte(i+3)
+  return word(16)/word(20)
+ }
+}
+async function exportBlob(p,mode='smooth',assets=images,progress=()=>{}){
+ validate(p)
+ const smooth=mode==='smooth',blocks=p.blocks
+ const csp="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';"+(smooth?" script-src 'unsafe-inline';":"")
+ const chunks=['<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">'+
+  '<meta name="viewport" content="width=device-width,initial-scale=1">'+
+  '<meta http-equiv="Content-Security-Policy" content="'+csp+'">'+
+  '<title>'+enc(p.title||'未命名作品')+'</title><style>'+$('#paperCSS').textContent+'</style></head>'+
+  '<body style="background:'+p.bg+'"><article class="paper" style="--page:'+p.bg+'">'+heading(p)]
+ for(const [i,b] of blocks.entries()){
+  progress(i+1,blocks.length)
+  chunks.push(beforeBlock(b,i,p))
+  if(b.type!=='image'){chunks.push(sheet(b,i,false,blocks));continue}
+  const src=await sourceFor(b.id,assets)
+  checkURL(src)
+  const ratio=ratioFromHeader(src)
+  if(Number.isFinite(ratio)&&ratio>0)ratios.set(b.id,ratio)
+  const markup=sheet(b,i,false,blocks)
+  const k=markup.indexOf('<img '),end=markup.indexOf('>',k)+1
+  chunks.push(markup.slice(0,k))
+  if(smooth)chunks.push(markup.slice(k,end)+'<script type="application/x-picture" id="file-'+b.id+'">')
+  chunks.push('<img data-id="'+b.id+'" src="',new Blob([src]),'" alt="">')
+  if(smooth)chunks.push('<\/script>')
+  chunks.push(markup.slice(end))
+  await new Promise(r=>setTimeout(r,0))
+ }
+ chunks.push('</article>\n<script id="project" type="application/json">'+JSON.stringify(p).replace(/</g,'\\u003c')+'<\/script>')
+ if(smooth)chunks.push('<noscript>请在启用 JavaScript 的浏览器中阅读，或导出兼容版。</noscript><script>'+watchPictures.toString()+'\n('+offlineReader.toString()+')()<\/script>')
+ chunks.push('</body></html>')
+ return new Blob(chunks,{type:'text/html;charset=utf-8'})
+}
+function filename(p,suffix){
+ return (p.title.trim().replace(/[\/\\:*?"<>|\x00-\x1f]/g,'_').replace(/[. ]+$/,'').slice(0,90)||'未命名作品')+suffix+'.html'
+}
+let fileURL='',requestedAt=0
+function releaseFile(){
+ if(!fileURL)return
+ const old=fileURL
+ // 未使用的副本立即释放。刚点击的链接保留一段时间供 Safari 接管下载。
+ const remaining=requestedAt+30000-Date.now()
+ if(remaining>0)setTimeout(()=>URL.revokeObjectURL(old),remaining)
+ else URL.revokeObjectURL(old)
+ fileURL='';requestedAt=0
+}
+async function prepareFile(p,mode,suffix,area,assets=images){
+ if(area.dataset.loading)return
+ area.dataset.loading='1'
+ releaseFile()
+ area.textContent='正在整理文字和图片…'
  try{
-  const url=URL.createObjectURL(new Blob([exportHTML()],{type:'text/html;charset=utf-8'}))
-  const a=document.createElement('a');a.href=url
-  a.download=(project.title.trim().replace(/[\/\\:*?"<>|\x00-\x1f]/g,'_').replace(/[. ]+$/,'')||'未命名作品')+'.html'
-  document.body.append(a);a.click();a.remove()
-  setTimeout(()=>URL.revokeObjectURL(url),120000)
-  toast('已请求下载 '+a.download)
- }catch{toast('导出失败，请检查可用空间或减少图片数量')}
+  const blob=await exportBlob(p,mode,assets,(i,n)=>area.textContent='正在生成　'+i+' / '+n)
+  if(!area.isConnected)return
+  const a=document.createElement('a')
+  a.download=filename(p,suffix)
+  a.href=fileURL=URL.createObjectURL(blob)
+  a.className='saveFile'
+  a.textContent='下载 '+a.download+' · '+(blob.size/1048576).toFixed(1)+' MB'
+  a.addEventListener('click',()=>{requestedAt=Date.now()})
+  area.replaceChildren(a)
+ }catch(err){area.textContent='未生成文件。请保留原稿，检查空间或分章导出。'+(err.message||'')}
+ finally{delete area.dataset.loading}
 }
+
 function check(ok){if(!ok)throw Error('文件不完整或格式不正确')}
 function validWords(w,types){
  check(types.includes(w.kind)&&typeof w.text==='string'&&color(w.color)&&color(w.bg))
@@ -892,6 +1143,9 @@ function validate(p){
  check(p.version===1&&typeof p.title==='string'&&typeof p.showTitle==='boolean'&&color(p.bg)&&Array.isArray(p.blocks))
  const ids=new Set()
  for(const b of p.blocks){
+  if(b.ratio!==undefined)check(Number.isFinite(b.ratio)&&b.ratio>0)
+  if(b.pageBg!==undefined)check(color(b.pageBg))
+  if(b.sectionTitle!==undefined)check(typeof b.sectionTitle==='string')
   check(Object.keys(gaps).includes(b.gap.kind));validWords(b.gap.words,['bridge'])
   if(b.type==='image'){
    check(typeof b.id==='string'&&/^[0-9a-f]{32}$/.test(b.id)&&!ids.has(b.id)&&Array.isArray(b.items))
@@ -906,108 +1160,356 @@ function checkURL(src){
  check(m&&mime(atob(src.slice(m[0].length,m[0].length+24)))===m[1])
  check(!/[^a-zA-Z0-9+/=]/.test(src.slice(m[0].length)))
 }
-async function parseFile(html){
- // 仅识别本工具写出的标记，不把外来网页交给浏览器解析或执行。
- const marker='<script id="project" type="application/json">',i=html.lastIndexOf(marker),j=html.indexOf('<\/script>',i)
- check(i>=0&&j>i)
- const p=JSON.parse(html.slice(i+marker.length,j)),ids=validate(p),data=new Map()
- readFormats(p)
- const re=/<img data-id="([0-9a-f]{32})" src="([^"]+)" alt="">/g
- for(const m of html.matchAll(re)){
-  check(ids.has(m[1])&&!data.has(m[1]));checkURL(m[2]);data.set(m[1],m[2])
+// 无脚本执行的文件解析：按字节寻找原始 img 数据和末尾工程信息。
+// 图片保留为文件切片。合并大量章节也不会把所有 HTML 变成大字符串。
+async function parseFile(file){
+ if(typeof file==='string')file=new Blob([file])
+ const decoder=new TextDecoder('iso-8859-1')
+ const marker='<script id="project" type="application/json">'
+ const prefix=/<img data-id="([0-9a-f]{32})" src="/g
+ const slices=new Map()
+ let start=0,pending=null,meta=-1
+ scan:while(start<file.size){
+  const end=Math.min(file.size,start+524288)
+  const chunk=decoder.decode(await file.slice(start,end).arrayBuffer())
+  let pos=0
+  while(pos<chunk.length){
+   if(pending){
+    const close=chunk.indexOf('"',pos)
+    const payload=Math.max(pos,pending.begin+32-start)
+    check(!/[^a-zA-Z0-9+/=]/.test(chunk.slice(payload,close<0?chunk.length:close)))
+    if(close<0){pos=chunk.length;break}
+    const slice=file.slice(pending.begin,start+close)
+    check(!slices.has(pending.id))
+    checkURL(await slice.slice(0,72).text())
+    slices.set(pending.id,slice)
+    pending=null;pos=close+1
+   }else{
+    prefix.lastIndex=pos
+    const match=prefix.exec(chunk)
+    const head=chunk.indexOf(marker,pos)
+    if(head>=0&&(!match||head<match.index)){
+     meta=start+head+marker.length;break scan
+    }
+    if(!match){
+     pos=end===file.size?chunk.length:Math.max(pos,chunk.length-90)
+     break
+    }
+    pos=prefix.lastIndex
+    pending={id:match[1],begin:start+pos}
+   }
+  }
+  start+=pos
  }
- check(ids.size===data.size)
+ check(meta>=0&&!pending&&file.size-meta<64*1024*1024)
+ const tail=await file.slice(meta).text(),stop=tail.indexOf('<\/script>')
+ check(stop>0)
+ const p=JSON.parse(tail.slice(0,stop)),ids=validate(p),data=new Map()
+ readFormats(p)
+ check(slices.size===ids.size)
  for(const b of p.blocks)if(b.type==='image'){
-  const src=data.get(b.id);await decode(src)
-  // 新编号避免再次打开同一篇文章时覆盖撤销记录里的图片。
-  const id=uid();data.delete(b.id);data.set(id,src);b.id=id
+  const slice=slices.get(b.id)
+  check(!!slice)
+  b.id=uid();data.set(b.id,slice)
  }
  return {p,data}
 }
-$('#file').onchange=async e=>{
- const f=e.target.files[0];if(!f)return
- lock(true);toast('正在检查作品…')
- try{
-  const {p,data}=await parseFile(await f.text())
-  if(!approve())return
-  for(const [id,src] of data)images.set(id,src)
-  load(p);toast('已打开作品')
- }catch{toast('无法打开，请选择本编辑器导出的完整 HTML 文件')}
- finally{lock(false)}
+function combine(chapters){
+ if(!chapters.length)throw Error('请选择作品')
+ const p=clone(chapters[0].p),data=new Map()
+ p.blocks=[]
+ for(const [i,ch] of chapters.entries()){
+  const blocks=clone(ch.p.blocks)
+  if(i&&blocks.length){
+   if(ch.p.bg!==p.bg)for(const b of blocks)b.pageBg=b.pageBg||ch.p.bg
+   if(ch.p.showTitle&&ch.p.title&&!blocks[0].sectionTitle)blocks[0].sectionTitle=ch.p.title
+  }
+  for(const b of blocks){
+   if(b.type==='image'){
+    const value=ch.data.get(b.id)
+    if(data.has(b.id))b.id=uid()
+    data.set(b.id,value)
+   }
+   p.blocks.push(b)
+  }
+ }
+ validate(p)
+ return {p,data}
 }
-// 一个事务写入排版和新增图片。连续拖动或改字时不重复写入大图。
-let db,failed=false,saved=new Set(),timer,revision=0,saving=false,dirty=false
+function divide(p,n){
+ check(Number.isSafeInteger(n)&&n>0)
+ const groups=[]
+ let part=[],count=0
+ for(const b of p.blocks){
+  if(b.type==='image'&&count>=n){groups.push(part);part=[];count=0}
+  part.push(b)
+  if(b.type==='image')count++
+ }
+ if(part.length||!groups.length)groups.push(part)
+ return groups.map((blocks,i)=>({...p,blocks,showTitle:!i&&p.showTitle}))
+}
+
+// 所有合并与导出都先在独立对象中完成，只有明确选择继续编辑才替换当前稿。
+const modal=$('#library'),body=$('#libraryBody')
+let files=[],batch=[],merging=false
+const btn=(cmd,label,cls='outline')=>'<button type="button" class="'+cls+'" data-cmd="'+cmd+'">'+enc(label)+'</button>'
+const info=s=>'<p class="help">'+enc(s)+'</p>'
+function screen(title,content){
+ releaseFile()
+ $('#libraryTitle').textContent=title
+ body.innerHTML=content+'<div id="out" role="status"></div>'
+ if(!modal.open)modal.showModal()
+ modal.scrollTop=0
+}
+function chooseFiles(multi){
+ merging=multi
+ const f=$('#file')
+ f.value='';f.multiple=true;f.click()
+}
+function openMenu(){
+ screen('打开作品',btn('one','打开 HTML 继续编辑','solid')+btn('choose','合并多个 HTML')+
+  btn('history','查看历史备份')+info('支持旧版和新版导出的 HTML。合并时可以调整文件顺序，直接下载不会改动当前草稿。'))
+}
+function exportMenu(){
+ const n=project.blocks.filter(b=>b.type==='image').length
+ screen('导出作品','<div class="summary">'+enc(project.title||'未命名作品')+' · '+n+' 张图片</div>'+
+  btn('smooth','生成完整 HTML · 按需播放','solid')+
+  info('推荐长篇使用。文字和图片一起保存，在浏览器中滚动阅读，远处的动图会暂停并卸载。')+
+  btn('static','生成兼容版 HTML')+info('无需脚本，适合系统预览。打开时会载入所有图片，长篇建议分章。')+
+  '<hr><h3>分章保存</h3><label>每章最多 <input id="per" type="number" inputmode="numeric" min="1" max="9999" value="10"> 张图</label>'+
+  btn('divide','列出章节')+info('按图片数量分章，文字和版式随章节保存。每个文件都能单独编辑。')+
+  '<hr>'+btn('choose','合并已有 HTML')+btn('history','历史备份'))
+}
+function chapters(){
+ const n=$('#per').valueAsNumber
+ if(!Number.isSafeInteger(n)||n<1||n>9999){$('#out').textContent='请填写 1 到 9999 的整数';return}
+ batch=divide(project,n)
+ screen('分章保存',btn('export','返回导出选项')+info('选一章，再点生成的下载链接。等本章下载完成后，再选下一章。不同章节间的转场和叠压会在重新合并时还原。')+
+  '<div class="chapters">'+batch.map((p,i)=>btn('part:'+i,'第 '+(i+1)+' 章 · '+p.blocks.filter(b=>b.type==='image').length+' 张图')).join('')+'</div>')
+}
+function listFiles(){
+ screen('按顺序合并',info('默认按文件名排序，最上方是第一章。保留各章文字、图层坐标和间距，使用首篇的标题及页面设置。')+
+  '<ol class="sources">'+files.map((f,i)=>'<li><span>'+enc(f.name)+'</span><div>'+btn('up:'+i,'上移')+btn('down:'+i,'下移')+btn('skip:'+i,'移出')+'</div></li>').join('')+'</ol>'+
+  btn('more','继续添加')+(files.length>=2?btn('join','合并并生成 HTML','solid')+btn('edit','合并后继续编辑'):'')+
+  info('生成 HTML 不会替换当前稿。移出仅影响上方列表。'))
+}
+async function replaceCurrent(p,assets=new Map()){
+ if(!approve())return
+ if(dirty&&db&&!(await save()))throw Error('当前稿未保存，请先导出。')
+ if(!db&&!project.blocks.length&&!project.title){
+  for(const [key,v] of assets)images.set(key,v)
+  modal.close();load(p);storageError();return
+ }
+ if(!db||conflict)throw Error('无法安全备份当前稿，请先导出。')
+ for(const [key,v] of assets)images.set(key,v)
+ forceHistory=true
+ modal.close()
+ load(p)
+ if(await save())toast('已打开作品，原稿可在历史备份中找到')
+}
+async function importFiles(edit){
+ const chapters=[]
+ for(const [i,file] of files.entries()){
+  $('#out').textContent='正在读取第 '+(i+1)+' 份 HTML…'
+  chapters.push(await parseFile(file))
+ }
+ const {p,data}=combine(chapters)
+ if(edit)await replaceCurrent(p,data)
+ else await prepareFile(p,'smooth','-合并',$('#out'),data)
+}
+$('#file').onchange=async e=>{
+ const list=Array.from(e.target.files)
+ e.target.value=''
+ if(!list.length)return
+ if(merging||list.length>1){
+  files.push(...list.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN',{numeric:true})))
+  listFiles();return
+ }
+ files=list
+ await runTask(()=>importFiles(true))
+}
+let versions=[]
+async function historyMenu(){
+ if(!db)throw Error('草稿库暂时不可用')
+ versions=await draftValue('history')||[]
+ screen('历史备份',info('保存修改前的版本，连续编辑时约每分钟保留一次。切换作品前单独备份，最多保留 12 份。恢复时会先保留当前稿。')+
+  (versions.length?versions.map(({p,at},i)=>'<div class="version"><strong>'+enc(p.title||'未命名作品')+'</strong>'+info(new Date(at).toLocaleString()+' · '+p.blocks.length+' 个块')+
+    btn('backup:'+i,'导出副本')+btn('restore:'+i,'恢复此版')+'</div>').join(''):info('暂时没有历史备份。'))+
+  '<a class="rescue" href="rescue.html" target="_blank" rel="noopener">打开只读紧急恢复页</a>')
+}
+let running=false
+async function runTask(fn){
+ if(running)return
+ running=true;modal.setAttribute('aria-busy','true')
+ try{await fn()}
+ catch(e){
+  if(!modal.open)openMenu()
+  $('#out').textContent='未完成。'+(e.message||'请检查文件格式和可用空间。')
+ }finally{running=false;modal.removeAttribute('aria-busy')}
+}
+modal.addEventListener('cancel',e=>{if(running)e.preventDefault()})
+modal.addEventListener('close',()=>{releaseFile();files=[];batch=[];versions=[];body.replaceChildren()})
+modal.addEventListener('click',e=>{
+ const hit=e.target.closest('[data-cmd]')
+ if(!hit||running)return
+ const [cmd,num]=hit.dataset.cmd.split(':'),i=Number(num)
+ if(cmd==='close')return modal.close()
+ if(cmd==='one'||cmd==='choose'||cmd==='more'){
+  if(cmd!=='more')files=[]
+  return chooseFiles(cmd!=='one')
+ }
+ if(cmd==='export')return exportMenu()
+ if(cmd==='divide')return chapters()
+ if(['up','down','skip'].includes(cmd)){
+  const j=i+(cmd==='up'?-1:1)
+  if(cmd==='skip')files.splice(i,1)
+  else if(files[j])[files[i],files[j]]=[files[j],files[i]]
+  return listFiles()
+ }
+ runTask(async()=>{
+  const area=$('#out')
+  switch(cmd){
+   case 'smooth':case 'static':await prepareFile(project,cmd,cmd==='static'?'-兼容':'',area);break
+   case 'part':
+    await prepareFile(batch[i],'smooth','-第'+String(i+1).padStart(3,'0')+'章',area)
+    if(area.querySelector('a'))area.querySelector('a').addEventListener('click',()=>hit.classList.add('sent'))
+    break
+   case 'join':case 'edit':await importFiles(cmd==='edit');break
+   case 'history':return historyMenu()
+   case 'backup':await prepareFile(versions[i].p,'smooth','-备份-'+versions[i].at,area);break
+   case 'restore':{
+    const p=clone(versions[i].p)
+    validate(p);await replaceCurrent(readFormats(p));break
+   }
+  }
+ })
+})
+
+// 旧版 v1 库保留原结构。历史只存排版快照，图片 ID 指向只追加的媒体。
+const DB_NAME='picture-story-editor-v1'
+let db,failed=false,timer,revision=0,saving=null,dirty=false,baseline,forceHistory=false,conflict=false
 function status(s){
- $('#status').innerHTML=(s==='已自动保存'?icon('check'):'')+'<span>'+s+'</span>'
+ $('#status').innerHTML=(s==='已自动保存'?icon('check'):'')+'<span>'+enc(s)+'</span>'
 }
 function storageError(){
- failed=true;$('#failure').hidden=!$('#preview').hidden;status('未保存')
+ failed=true
+ $('#failure').textContent=conflict?'另一标签已更新草稿。请先导出本页副本。':'无法自动保存，请先导出作品'
+ $('#failure').hidden=!$('#preview').hidden;status('未保存')
 }
-function connect(){
+function connect(existingOnly=false){
  return new Promise((resolve,reject)=>{
-  const limit=setTimeout(()=>reject(Error('打开草稿超时')),6000)
-  const r=indexedDB.open('picture-story-editor-v1',1)
-  r.onupgradeneeded=()=>{try{r.result.createObjectStore('draft');r.result.createObjectStore('media')}catch(err){reject(err)}}
-  r.onerror=()=>reject(r.error);r.onblocked=()=>reject(Error('草稿数据库暂时不可用'))
-  r.onsuccess=()=>{clearTimeout(limit);resolve(r.result)}
+  let stopped=false
+  function stop(e){stopped=true;clearTimeout(limit);reject(e)}
+  const limit=setTimeout(()=>stop(Error('打开草稿超时')),12000)
+  const r=indexedDB.open(DB_NAME)
+  r.onupgradeneeded=()=>{
+   if(existingOnly||stopped){r.transaction.abort();return}
+   r.result.createObjectStore('draft');r.result.createObjectStore('media')
+  }
+  r.onerror=()=>stop(r.error)
+  r.onblocked=()=>stop(Error('草稿数据库暂时不可用'))
+  r.onsuccess=()=>{
+   clearTimeout(limit)
+   if(stopped||r.result.version!==1){r.result.close();stop(Error('未识别的数据库版本'));return}
+   resolve(r.result)
+  }
  })
 }
 function transaction(t){
  return new Promise((resolve,reject)=>{
-  t.oncomplete=resolve;t.onabort=t.onerror=()=>reject(t.error)
+  t.oncomplete=resolve;t.onabort=()=>reject(t.error||Error('写入中断'))
  })
 }
-async function restore(){
- const t=db.transaction(['draft','media'],'readonly')
- const d=t.objectStore('draft').get('current'),k=t.objectStore('media').getAllKeys(),v=t.objectStore('media').getAll()
+async function draftValue(key){
+ const t=db.transaction('draft','readonly'),r=t.objectStore('draft').get(key)
  await transaction(t)
- if(!d.result)return null
- const ids=validate(d.result)
- for(const [i,id] of k.result.entries())if(ids.has(id)){
-  checkURL(v.result[i]);images.set(id,v.result[i])
- }
- check([...ids].every(id=>images.has(id)));saved=ids
- return readFormats(d.result)
+ return r.result
+}
+async function restore(){
+ const p=await draftValue('current')
+ if(p===undefined)return null
+ validate(p)
+ return readFormats(p)
 }
 function queueSave(){
  dirty=true;revision++;clearTimeout(timer)
- if(!db)return storageError()
- status('保存中…');timer=setTimeout(save,300)
+ if(!db||conflict)return storageError()
+ status('保存中…');timer=setTimeout(save,450)
+}
+async function commit(){
+ const n=revision,p=clone(project),archive=forceHistory
+ const ids=validate(p),assets=new Map(images)
+ // 每次只把一张新增图从 File 转为原格式。事务失败时旧稿仍能引用原图片。
+ for(const id of ids)if(assets.has(id)){
+  const value=await sourceFor(id,assets)
+  checkURL(value)
+  const t=db.transaction('media','readwrite')
+  t.objectStore('media').add(value,id)
+  await transaction(t)
+  images.delete(id)
+ }
+ const tx=db.transaction('draft','readwrite')
+ const done=transaction(tx),store=tx.objectStore('draft')
+ const current=store.get('current'),history=store.get('history')
+ const serial=JSON.stringify(p)
+ history.onsuccess=()=>{
+  try{
+   const old=current.result,raw=JSON.stringify(old)
+   if(raw!==baseline){conflict=true;tx.abort();return}
+   const rows=history.result||[],now=Date.now()
+   if(old&&raw!==serial&&(archive||!rows.length||now-rows[0].at>=60000)){
+    rows.unshift({at:now,p:old})
+    store.put(rows.slice(0,12),'history')
+   }
+   store.put(p,'current')
+  }catch{tx.abort()}
+ }
+ await done
+ baseline=serial
+ failed=false;$('#failure').hidden=true
+ if(revision===n){forceHistory=false;dirty=false;status('已自动保存')}
 }
 async function save(){
  clearTimeout(timer)
- if(saving||!db||!project)return
- const n=revision;saving=true
- let tx
- try{
-  const ids=validate(project)
-  tx=db.transaction(['draft','media'],'readwrite')
-  const media=tx.objectStore('media')
-  for(const id of ids)if(!saved.has(id)){check(images.has(id));media.put(images.get(id),id)}
-  for(const id of saved)if(!ids.has(id))media.delete(id)
-  tx.objectStore('draft').put(project,'current')
-  await transaction(tx);saved=ids;failed=false;$('#failure').hidden=true
-  if(n===revision){dirty=false;status('已自动保存')}
- }catch{try{tx?.abort()}catch{}storageError()}
- finally{saving=false;if(n!==revision)queueSave()}
+ if(!db||!project||conflict)return false
+ if(saving)return saving
+ if(!dirty)return true
+ saving=(async()=>{
+  try{
+   while(dirty)await commit()
+   return true
+  }catch(e){storageError();return false}
+  finally{saving=null}
+ })()
+ return saving
 }
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&project&&dirty)save()})
-window.addEventListener('pagehide',()=>{if(project&&dirty)save()})
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&dirty)save()})
+window.addEventListener('pagehide',()=>{if(dirty)save()})
 async function init(){
  try{
   db=await connect()
-  db.onversionchange=()=>{try{db.close()}catch{}db=null;storageError()}
+  db.onversionchange=()=>{db.close();db=null;storageError()}
   db.onclose=()=>{db=null;storageError()}
-  project=await restore()
- }catch{db=null;storageError()}
- if(!project){
-  try{project=demo()}catch{project=blank()}
-  queueSave()
- }else status('已自动保存')
+  const stored=await draftValue('current')
+  baseline=JSON.stringify(stored)
+  if(stored!==undefined){
+   validate(stored)
+   project=readFormats(stored)
+   status('已自动保存')
+  }else{
+   project=demo();queueSave()
+  }
+ }catch{
+  // 读取失败绝不把空白稿或示例写回。
+  db?.close();db=null
+  project=blank();storageError()
+  $('#failure').textContent='无法读取原稿，已暂停写入。请在「页面设置」中打开紧急恢复。'
+ }
  layer=current()?.items?.length?0:-1
  refresh();lock(false)
 }
 init()
+
 </script>
 </body>
 </html>

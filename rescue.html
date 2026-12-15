@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="图文编辑器">
+<meta name="theme-color" content="#ffffff">
+<title>紧急恢复 · 图文编辑器</title>
+<style id="paperCSS">
+*{box-sizing:border-box}
+html,body{margin:0;-webkit-text-size-adjust:100%;text-size-adjust:100%;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+.paper{width:100%;max-width:1080px;margin:0 auto;background:var(--page);container-type:inline-size;overflow:hidden}
+.sheet{overflow:hidden;position:relative;container-type:inline-size;background:var(--page);isolation:isolate}
+.sheet img{display:block;width:100%;height:auto}
+.words{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.42;font-size:calc(var(--size)*.1vw);font-size:calc(var(--size)*.1cqw);background:var(--fill)}
+.float{position:absolute;z-index:1;left:var(--x);top:var(--y);transform:translate(calc(-1 * var(--x)),calc(-1 * var(--y)));max-width:var(--wide);width:max-content}
+.bubble.lb,.bubble.rb{top:min(var(--y),calc(100% - .9em))}
+.bubble.lt,.bubble.rt{top:max(var(--y),.9em)}
+.bubble{filter:drop-shadow(0 .1em .18em #18254025);padding:.46em .92em;border-radius:1em;min-width:2.6em}
+.bubble:after{content:"";position:absolute;width:1.02em;height:.85em;background:var(--fill);top:calc(100% - .02em);left:21%;clip-path:polygon(0 0,100% 0,0 100%);transform:skew(-20deg)}
+.bubble.rb:after,.bubble.rt:after{right:21%;left:auto;transform:scaleX(-1) skew(-20deg)}
+.bubble.lt:after,.bubble.rt:after{top:auto;bottom:calc(100% - .02em);transform:scaleY(-1) skew(-20deg)}
+.bubble.rt:after{transform:scale(-1) skew(-20deg)}
+.bubble.none:after{display:none}
+.caption{width:100%;max-width:none;left:0;transform:translateY(calc(-1 * var(--y)));padding:.32em .8em;text-shadow:0 .06em .15em #0004}
+.note{padding:.36em .72em;border:.067em solid currentColor}
+.para,.bridge{padding:1.25em 5%;line-height:1.75}
+.bridge{padding:9% 6%}
+.heading{margin:0;padding:5% 4%;font-size:5vw;font-size:5cqw;text-align:center;overflow-wrap:anywhere}
+.slim{height:6px}
+.sheet.offset{width:94%}
+.sheet.over{margin-left:6%;margin-top:-4%;box-shadow:0 0 0 .55vw var(--page);box-shadow:0 0 0 .55cqw var(--page)}
+.sheet.over.offsetNext{width:88%;margin-left:6%}
+</style>
+<style>
+body{background:#f6f6fb;color:#222532;padding:5vw 16px;font:16px/1.6 -apple-system,BlinkMacSystemFont,sans-serif}
+main{max-width:680px;margin:auto;background:white;border-radius:22px;padding:clamp(18px,4vw,42px);box-shadow:0 12px 55px #2225320d}
+h1{font-size:26px;margin:4px 0}p{color:#65677c}small{color:#6149ce;font-weight:600}
+button,select,.saveFile{font:inherit;padding:12px;border-radius:12px;border:1px solid #d7d6e3;background:white;color:#4b36ac;margin:6px 0;min-height:48px;max-width:100%}
+select{display:block;width:100%;color:#222532}
+.saveFile,button.primary{display:block;background:#604bce;color:white;text-align:center;width:100%;text-decoration:none;border:0;font-weight:600}
+#out:not(:empty){margin-top:18px;overflow-wrap:anywhere}
+button:disabled{opacity:.5}
+</style></head>
+<body><main>
+<small>图文编辑器　/　只读模式</small>
+<h1>紧急恢复</h1>
+<p>从当前浏览器导出作品。这里不会播放动图、修改草稿或新建数据库。</p>
+<div id="state" role="status">正在查找已有草稿…</div>
+<section id="choices" hidden>
+<label>选择要保存的版本<select id="version"></select></label>
+<label>导出范围<select id="range"></select></label>
+<button class="primary" id="make">生成可编辑的 HTML</button>
+<button id="meta">仅下载文字与排版 JSON</button>
+</section>
+<div id="out" role="status"></div>
+<p>长篇作品可分段保存，再用编辑器的「打开 → 合并多个 HTML」拼回整篇。若找不到草稿，请核对设备、网站和浏览器个人资料。</p>
+</main>
+<script>
+'use strict'
+
+const $=s=>document.querySelector(s), all=s=>[...document.querySelectorAll(s)]
+
+const enc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const color=v=>typeof v==='string'&&/^#[0-9a-f]{6}$/i.test(v)
+
+const gaps={join:'紧贴',slim:'窄缝',space:'留白配文字',over:'错位叠压'}
+const tails={lb:'左下',rb:'右下',lt:'左上',rt:'右上',none:'无'}
+
+function ink(bg){return parseInt(bg.slice(1,3),16)*.3+parseInt(bg.slice(3,5),16)*.59+parseInt(bg.slice(5),16)*.11>150?'#181820':'#ffffff'}
+// 编辑、预览与导出共享文字样式。锚点百分比同时用于定位和原点偏移，拖到边沿也能保留整个文字框。
+function style(w){
+ return '--size:'+w.size+';color:'+w.color+';font-weight:'+w.weight+';text-align:'+w.align+';--fill:'+w.bg+Math.round(w.opacity*2.55).toString(16).padStart(2,'0')+';--x:'+w.x+'%;--y:'+w.y+'%;--wide:'+w.wide+'%'
+}
+function words(w,l=null){
+ const floating=l!==null
+ return '<div class="words '+w.kind+(floating?' float '+w.tail:'')+'" style="'+style(w)+'"'+(floating?' data-layer="'+l+'"':'')+'>'+enc(w.text)+'</div>'
+}
+// 编辑器与离线阅读页共用。只激活视口附近的图片，离开时保留原比例。
+function watchPictures(source, remember=()=>{}){
+ const active=new Map(),broken=new WeakSet()
+ let frame=0,working=false,queue=[],suspended=false
+ function schedule(){
+  if(!frame)frame=setTimeout(update,32)
+ }
+ // 用可撤销的本地 URL 呈现，离屏后同时释放引用和播放资源。
+ function objectURL(data){
+  const offset=data.indexOf(',')+1
+  if(!offset||!/^data:image\/(gif|png|jpeg|webp);base64,/.test(data.slice(0,40)))throw Error('无法显示图片')
+  const pieces=[]
+  for(let i=offset;i<data.length;i+=131072){
+   const str=atob(data.slice(i,i+131072)),bytes=new Uint8Array(str.length)
+   for(let j=0;j<str.length;j++)bytes[j]=str.charCodeAt(j)
+   pieces.push(bytes)
+  }
+  return URL.createObjectURL(new Blob(pieces,{type:data.slice(5,data.indexOf(';'))}))
+ }
+ function release(el){
+  const token=active.get(el)
+  active.delete(el)
+  el.onload=el.onerror=null
+  el.removeAttribute('src')
+  if(token?.url)URL.revokeObjectURL(token.url)
+ }
+ async function pump(){
+  if(working)return
+  working=true
+  try{
+   while(queue.length){
+    const el=queue.shift()
+    if(active.has(el)||!el.isConnected||broken.has(el))continue
+    const id=el.dataset.photo,token={}
+    active.set(el,token)
+    try{
+     const src=await source(id)
+     if(active.get(el)!==token||!el.isConnected)continue
+     if(!src)throw Error()
+     el.onload=()=>{
+      if(el.naturalWidth&&el.naturalHeight){
+       const ratio=el.naturalWidth/el.naturalHeight
+       el.style.aspectRatio='auto '+ratio
+       remember(id,ratio);schedule()
+      }
+     }
+     el.onerror=()=>{broken.add(el);el.alt='此图片暂时无法显示';schedule()}
+     token.url=objectURL(src)
+     el.src=token.url
+    }catch{if(active.get(el)===token){broken.add(el);el.alt='此图片暂时无法读取'}}
+   }
+  }finally{working=false}
+ }
+ function update(){
+  frame=0
+  const list=[],desk=document.getElementById('desk'),mini=document.getElementById('panel')
+  const view={top:0,bottom:innerHeight}
+  const box=desk?.getBoundingClientRect(),small=mini?.getBoundingClientRect()
+  if(!suspended)for(const el of document.querySelectorAll('img[data-photo]')){
+   const r=el.getBoundingClientRect()
+   if(!r.width||broken.has(el))continue
+   const area=desk?.contains(el)?box:mini?.contains(el)?small:view
+   const distance=Math.max(area.top-r.bottom,r.top-area.bottom,0)
+   if(distance<200)list.push({el,distance})
+  }
+  list.sort((a,b)=>a.distance-b.distance)
+  // 屏幕中可见的图全部显示，只额外预取最近的两张。
+  let extra=0
+  queue=list.filter(x=>!x.distance||++extra<=2).map(x=>x.el)
+  const wanted=new Set(queue)
+  for(const el of active.keys())if(!wanted.has(el))release(el)
+  pump()
+ }
+ document.addEventListener('scroll',schedule,true)
+ window.addEventListener('resize',schedule)
+ document.addEventListener('visibilitychange',()=>{suspended=document.hidden;schedule()})
+ window.addEventListener('pageshow',()=>{suspended=false;schedule()})
+ schedule()
+ return schedule
+}
+
+function readStored(id){
+ return new Promise((resolve,reject)=>{
+  if(!db)return reject(Error('无法连接草稿库'))
+  const r=db.transaction('media','readonly').objectStore('media').get(id)
+  r.onsuccess=()=>resolve(r.result)
+  r.onerror=()=>reject(r.error)
+ })
+}
+async function sourceFor(id,assets=images){
+ const obj=assets.get(id)
+ if(obj instanceof Blob)return obj.type.startsWith('image/')?readURL(obj):obj.text()
+ if(typeof obj==='string')return obj
+ return readStored(id)
+}
+const ratios=new Map()
+
+function pictureHTML(b){
+ const r=ratios.get(b.id)||b.ratio||1.6
+ return '<img data-photo="'+b.id+'" style="aspect-ratio:auto '+r+'" alt="" decoding="async">'
+}
+function sheet(b,i,editing=false,blocks=project.blocks){
+ let cls='sheet'
+ if(!editing){
+  const over=i>0&&b.gap.kind==='over',next=blocks[i+1]?.gap.kind==='over'
+  if(over||next)cls+=' offset'
+  if(over)cls+=' over'
+  if(next)cls+=' offsetNext'
+ }
+ const bg=b.pageBg?' style="--page:'+b.pageBg+'"':''
+ return '<section class="'+cls+'"'+bg+'>'+(b.type==='image'?pictureHTML(b)+b.items.map(words).join(''):words(b.words))+'</section>'
+}
+function heading(p){
+ return p.showTitle&&p.title?'<h1 class="heading" style="color:'+ink(p.bg)+'">'+enc(p.title)+'</h1>':''
+}
+function beforeBlock(b,i,owner=project){
+ const gap=i&&b.gap.kind==='slim'?'<div class="slim"></div>':i&&b.gap.kind==='space'?words(b.gap.words):''
+ const title=b.sectionTitle?heading({showTitle:true,title:b.sectionTitle,bg:b.pageBg||owner.bg}):''
+ return b.pageBg?'<div style="background:'+b.pageBg+'">'+gap+title+'</div>':gap+title
+}
+
+function readURL(file){
+ return new Promise((resolve,reject)=>{
+  const f=new FileReader();f.onload=()=>resolve(f.result);f.onerror=()=>reject(f.error);f.onabort=reject;f.readAsDataURL(file)
+ })
+}
+
+function mime(head){
+ if(/^GIF8[79]a/.test(head))return 'image/gif'
+ if(head.startsWith('\xff\xd8\xff'))return 'image/jpeg'
+ if(head.startsWith('\x89PNG\r\n\x1a\n'))return 'image/png'
+ if(head.startsWith('RIFF')&&head.slice(8,12)==='WEBP')return 'image/webp'
+ throw Error('图片格式不支持')
+}
+
+// 生成普通版和按需播放版。两种格式保留同一份可编辑工程和旧版 img 标记。
+function offlineReader(){
+ const media=id=>{
+  const text=document.getElementById('file-'+id).textContent
+  const begin=text.indexOf(' src="')+6
+  return text.slice(begin,text.indexOf('"',begin))
+ }
+ watchPictures(media)
+}
+function ratioFromHeader(src){
+ const data=atob(src.slice(src.indexOf(',')+1,src.indexOf(',')+33))
+ const byte=i=>data.charCodeAt(i)
+ if(data.startsWith('GIF8'))return (byte(6)+256*byte(7))/(byte(8)+256*byte(9))
+ if(data.slice(1,4)==='PNG'){
+  const word=i=>byte(i)*16777216+byte(i+1)*65536+byte(i+2)*256+byte(i+3)
+  return word(16)/word(20)
+ }
+}
+async function exportBlob(p,mode='smooth',assets=images,progress=()=>{}){
+ validate(p)
+ const smooth=mode==='smooth',blocks=p.blocks
+ const csp="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';"+(smooth?" script-src 'unsafe-inline';":"")
+ const chunks=['<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">'+
+  '<meta name="viewport" content="width=device-width,initial-scale=1">'+
+  '<meta http-equiv="Content-Security-Policy" content="'+csp+'">'+
+  '<title>'+enc(p.title||'未命名作品')+'</title><style>'+$('#paperCSS').textContent+'</style></head>'+
+  '<body style="background:'+p.bg+'"><article class="paper" style="--page:'+p.bg+'">'+heading(p)]
+ for(const [i,b] of blocks.entries()){
+  progress(i+1,blocks.length)
+  chunks.push(beforeBlock(b,i,p))
+  if(b.type!=='image'){chunks.push(sheet(b,i,false,blocks));continue}
+  const src=await sourceFor(b.id,assets)
+  checkURL(src)
+  const ratio=ratioFromHeader(src)
+  if(Number.isFinite(ratio)&&ratio>0)ratios.set(b.id,ratio)
+  const markup=sheet(b,i,false,blocks)
+  const k=markup.indexOf('<img '),end=markup.indexOf('>',k)+1
+  chunks.push(markup.slice(0,k))
+  if(smooth)chunks.push(markup.slice(k,end)+'<script type="application/x-picture" id="file-'+b.id+'">')
+  chunks.push('<img data-id="'+b.id+'" src="',new Blob([src]),'" alt="">')
+  if(smooth)chunks.push('<\/script>')
+  chunks.push(markup.slice(end))
+  await new Promise(r=>setTimeout(r,0))
+ }
+ chunks.push('</article>\n<script id="project" type="application/json">'+JSON.stringify(p).replace(/</g,'\\u003c')+'<\/script>')
+ if(smooth)chunks.push('<noscript>请在启用 JavaScript 的浏览器中阅读，或导出兼容版。</noscript><script>'+watchPictures.toString()+'\n('+offlineReader.toString()+')()<\/script>')
+ chunks.push('</body></html>')
+ return new Blob(chunks,{type:'text/html;charset=utf-8'})
+}
+function filename(p,suffix){
+ return (p.title.trim().replace(/[\/\\:*?"<>|\x00-\x1f]/g,'_').replace(/[. ]+$/,'').slice(0,90)||'未命名作品')+suffix+'.html'
+}
+let fileURL='',requestedAt=0
+function releaseFile(){
+ if(!fileURL)return
+ const old=fileURL
+ // 未使用的副本立即释放。刚点击的链接保留一段时间供 Safari 接管下载。
+ const remaining=requestedAt+30000-Date.now()
+ if(remaining>0)setTimeout(()=>URL.revokeObjectURL(old),remaining)
+ else URL.revokeObjectURL(old)
+ fileURL='';requestedAt=0
+}
+async function prepareFile(p,mode,suffix,area,assets=images){
+ if(area.dataset.loading)return
+ area.dataset.loading='1'
+ releaseFile()
+ area.textContent='正在整理文字和图片…'
+ try{
+  const blob=await exportBlob(p,mode,assets,(i,n)=>area.textContent='正在生成　'+i+' / '+n)
+  if(!area.isConnected)return
+  const a=document.createElement('a')
+  a.download=filename(p,suffix)
+  a.href=fileURL=URL.createObjectURL(blob)
+  a.className='saveFile'
+  a.textContent='下载 '+a.download+' · '+(blob.size/1048576).toFixed(1)+' MB'
+  a.addEventListener('click',()=>{requestedAt=Date.now()})
+  area.replaceChildren(a)
+ }catch(err){area.textContent='未生成文件。请保留原稿，检查空间或分章导出。'+(err.message||'')}
+ finally{delete area.dataset.loading}
+}
+
+function check(ok){if(!ok)throw Error('文件不完整或格式不正确')}
+function validWords(w,types){
+ check(types.includes(w.kind)&&typeof w.text==='string'&&color(w.color)&&color(w.bg))
+ check([400,500,700].includes(w.weight)&&['left','center','right'].includes(w.align)&&Object.keys(tails).includes(w.tail))
+ for(const [k,min,max] of [['size',12,90],['wide',15,100],['opacity',0,100],['x',0,100],['y',0,100]])check(Number.isFinite(w[k])&&w[k]>=min&&w[k]<=max)
+}
+function validate(p){
+ check(p.version===1&&typeof p.title==='string'&&typeof p.showTitle==='boolean'&&color(p.bg)&&Array.isArray(p.blocks))
+ const ids=new Set()
+ for(const b of p.blocks){
+  if(b.ratio!==undefined)check(Number.isFinite(b.ratio)&&b.ratio>0)
+  if(b.pageBg!==undefined)check(color(b.pageBg))
+  if(b.sectionTitle!==undefined)check(typeof b.sectionTitle==='string')
+  check(Object.keys(gaps).includes(b.gap.kind));validWords(b.gap.words,['bridge'])
+  if(b.type==='image'){
+   check(typeof b.id==='string'&&/^[0-9a-f]{32}$/.test(b.id)&&!ids.has(b.id)&&Array.isArray(b.items))
+   ids.add(b.id);for(const w of b.items)validWords(w,['caption','bubble','note'])
+  }else{check(b.type==='para');validWords(b.words,['para'])}
+ }
+ return ids
+}
+function checkURL(src){
+ check(typeof src==='string')
+ const m=/^data:(image\/(?:jpeg|gif|png|webp));base64,/.exec(src)
+ check(m&&mime(atob(src.slice(m[0].length,m[0].length+24)))===m[1])
+ check(!/[^a-zA-Z0-9+/=]/.test(src.slice(m[0].length)))
+}
+
+const DB_NAME='picture-story-editor-v1'
+let db,failed=false,timer,revision=0,saving=null,dirty=false,baseline,forceHistory=false,conflict=false
+
+function connect(){
+ return new Promise((resolve,reject)=>{
+  let stopped=false
+  function stop(e){stopped=true;clearTimeout(limit);reject(e)}
+  const limit=setTimeout(()=>stop(Error('打开草稿超时')),12000)
+  const r=indexedDB.open(DB_NAME)
+  r.onupgradeneeded=()=>{r.transaction.abort()}
+  r.onerror=()=>stop(r.error)
+  r.onblocked=()=>stop(Error('草稿数据库暂时不可用'))
+  r.onsuccess=()=>{
+   clearTimeout(limit)
+   if(stopped||r.result.version!==1){r.result.close();stop(Error('未识别的数据库版本'));return}
+   resolve(r.result)
+  }
+ })
+}
+function transaction(t){
+ return new Promise((resolve,reject)=>{
+  t.oncomplete=resolve;t.onabort=()=>reject(t.error||Error('写入中断'))
+ })
+}
+async function draftValue(key){
+ const t=db.transaction('draft','readonly'),r=t.objectStore('draft').get(key)
+ await transaction(t)
+ return r.result
+}
+
+const images=new Map()
+const rows=[]
+async function rescue(){
+ if(typeof indexedDB.databases!=='function')throw Error('此浏览器不能安全列出数据库。请使用原设备的 Safari。')
+ const found=(await indexedDB.databases()).some(d=>d.name===DB_NAME&&d.version===1)
+ if(!found)throw Error('当前浏览环境没有检测到作品库。')
+ db=await connect()
+ db.onversionchange=()=>db.close()
+ const current=await draftValue('current'),history=await draftValue('history')
+ if(current)rows.push({p:current})
+ if(Array.isArray(history))rows.push(...history)
+ if(!rows.length)throw Error('库中没有已保存的草稿。')
+ rows.forEach(({p,at},i)=>{
+  const who=at?new Date(at).toLocaleString():'当前草稿'
+  $('#version').add(new Option(who+' · '+(p?.title||'未命名作品'),i))
+ })
+ $('#state').textContent=''
+ $('#choices').hidden=false
+ ranges()
+}
+function chosen(){return rows[Number($('#version').value)].p}
+function ranges(){
+ releaseFile()
+ $('#out').replaceChildren()
+ const blocks=chosen()?.blocks||[],r=$('#range')
+ r.replaceChildren(new Option('全部 · '+blocks.length+' 个块','all'))
+ for(let i=0;i<blocks.length;i+=5)r.add(new Option('第 '+(i+1)+' 至 '+Math.min(i+5,blocks.length)+' 块',i))
+}
+$('#version').onchange=ranges
+$('#range').onchange=()=>{releaseFile();$('#out').replaceChildren()}
+$('#meta').onclick=()=>{
+ releaseFile()
+ const a=document.createElement('a')
+ a.download='图文排版-'+Date.now()+'.json'
+ a.href=fileURL=URL.createObjectURL(new Blob([JSON.stringify(chosen())],{type:'application/json'}))
+ a.textContent='再次下载本版全部文字与排版（不含图片）'
+ $('#out').replaceChildren(a)
+ requestedAt=Date.now();a.click()
+}
+$('#make').onclick=async()=>{
+ const p=chosen(),range=$('#range').value,start=Number(range)
+ const controls=all('select,button')
+ controls.forEach(n=>n.disabled=true)
+ try{
+  const part=range==='all'?p:{...p,blocks:p.blocks.slice(start,start+5),showTitle:start===0&&p.showTitle}
+  await prepareFile(part,'smooth','-恢复'+(range==='all'?'':'-'+String(start+1).padStart(4,'0')),$('#out'))
+ }finally{controls.forEach(n=>n.disabled=false)}
+}
+rescue().catch(e=>$('#state').textContent=e.message)
+
+
+</script></body></html>
