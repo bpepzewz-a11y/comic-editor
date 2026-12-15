@@ -266,7 +266,7 @@ img[data-photo]:not([src]){background:linear-gradient(110deg,#8881,#8882)}
 <header><h2 id="libraryTitle">作品管理</h2><button data-cmd="close" aria-label="关闭">关闭</button></header>
 <div id="libraryBody"></div>
 </dialog>
-<input type="file" id="pictures" hidden accept="image/jpeg,image/png,image/webp,image/gif,.jpg,.jpeg,.png,.webp,.gif" multiple>
+<input type="file" id="pictures" hidden accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif" multiple>
 <input type="file" id="file" hidden accept=".html,.htm,text/html">
 <script>
 'use strict'
@@ -362,9 +362,9 @@ function demo(){
  p.blocks[1].items.push({...textStyle('note','傍晚，末班电车驶过。'),opacity:93})
  return p
 }
-function toast(s){
+function toast(s,ms=3000){
  const el=$('#notice');el.textContent=s;el.hidden=false
- clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.hidden=true,3000)
+ clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.hidden=true,ms)
 }
 function snapshot(){return {p:clone(project),index,layer,tab}}
 function checkpoint(key){
@@ -610,7 +610,7 @@ function draw(){
  const tail=stack.querySelector('#blank,.append')
  if(tail&&!!blocks.length!==tail.classList.contains('append'))tail.remove()
  if(!stack.querySelector('#blank,.append'))stack.insertAdjacentHTML('beforeend',blocks.length?'<div class="append"><button class="outline" data-a="append">'+icon('plus')+'添加图片</button><button class="outline" data-a="appendText">'+icon('text')+'添加文字块</button></div>':
- '<div id="blank">'+icon('image')+'<h2>从第一张图片开始</h2><p class="help">支持 JPG、PNG、WebP 和 GIF 动图</p><button class="solid" data-a="image">'+icon('plus')+'添加图片</button> <button class="outline" data-a="para">文字块</button></div>')
+ '<div id="blank">'+icon('image')+'<h2>从第一张图片开始</h2><p class="help">支持 JPG、PNG、WebP、GIF 动图和 HEIC / HEIF 照片</p><button class="solid" data-a="image">'+icon('plus')+'添加图片</button> <button class="outline" data-a="para">文字块</button></div>')
  updatePhotos()
 }
 
@@ -912,8 +912,55 @@ function mime(head){
  if(head.startsWith('RIFF')&&head.slice(8,12)==='WEBP')return 'image/webp'
  throw Error('图片格式不支持')
 }
+// 只在导入时识别 HEIF 容器。照片选择器若已转为 JPEG，仍按实际文件头处理。
+function heifType(head){
+ if(head.slice(4,8)!=='ftyp'||head.length<16)return ''
+ const size=new DataView(Uint8Array.from(head.slice(0,4),c=>c.charCodeAt(0)).buffer).getUint32(0)
+ if(size<16)return ''
+ const brands=[head.slice(8,12)]
+ for(let i=16;i+4<=Math.min(size,head.length);i+=4)brands.push(head.slice(i,i+4))
+ if(brands.some(b=>b==='avif'||b==='avis'))return ''
+ if(brands.some(b=>['heic','heix','hevc','hevx','heim','heis','hevm','hevs'].includes(b)))return 'image/heic'
+ return brands[0]==='mif1'||brands[0]==='msf1'?'image/heif':''
+}
+async function importHEIF(file,type){
+ const blob=file.slice(0,file.size,type)
+ const url=URL.createObjectURL(blob)
+ const canvas=document.createElement('canvas')
+ let photo
+ try{
+  try{photo=await decode(url)}
+  catch{
+   if(typeof createImageBitmap!=='function')throw Error()
+   photo=await createImageBitmap(blob)
+  }
+  const w=photo.naturalWidth||photo.width,h=photo.naturalHeight||photo.height
+  if(!w||!h)throw Error()
+  const scale=Math.min(1,1920/Math.max(w,h))
+  canvas.width=Math.max(1,Math.round(w*scale))
+  canvas.height=Math.max(1,Math.round(h*scale))
+  const ctx=canvas.getContext('2d')
+  ctx.fillStyle='#fff'
+  ctx.fillRect(0,0,canvas.width,canvas.height)
+  ctx.imageSmoothingQuality='high'
+  ctx.drawImage(photo,0,0,canvas.width,canvas.height)
+  // 无论尺寸大小都转换，避免把原始 HEIC 写进旧版无法读取的草稿和 HTML。
+  const jpeg=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.91))
+  if(!jpeg?.size||jpeg.type!=='image/jpeg')throw Error()
+  return jpeg
+ }catch{
+  throw new Error('HEIF_IMPORT_FAILED')
+ }finally{
+  photo?.close?.()
+  if(photo instanceof HTMLImageElement)photo.removeAttribute('src')
+  canvas.width=canvas.height=1
+  URL.revokeObjectURL(url)
+ }
+}
 async function importPhoto(file){
- const head=String.fromCharCode(...new Uint8Array(await file.slice(0,32).arrayBuffer()))
+ const head=String.fromCharCode(...new Uint8Array(await file.slice(0,256).arrayBuffer()))
+ const heif=heifType(head)
+ if(heif)return importHEIF(file,heif)
  const type=mime(head)
  const blob=file.slice(0,file.size,type)
  if(type==='image/gif'){
@@ -940,6 +987,7 @@ $('#pictures').onchange=async e=>{
  lock(true);toast('正在读取图片…')
  try{
   const rows=[]
+  let heifError=false
   for(const f of files){
    try{const id=uid(),asset=await importPhoto(f)
     if(asset instanceof Blob&&asset.type==='image/gif'){
@@ -947,14 +995,19 @@ $('#pictures').onchange=async e=>{
      const r=(header[6]+256*header[7])/(header[8]+256*header[9])
      if(Number.isFinite(r)&&r>0)ratios.set(id,r)
     }
-    rows.push([id,asset])}catch{}
+    rows.push([id,asset])
+   }catch(error){
+    if(error.message==='HEIF_IMPORT_FAILED'||/\.hei[cf]$/i.test(f.name)||/^image\/hei[cf]$/i.test(f.type))heifError=true
+   }
   }
-  if(!rows.length)return toast('图片无法读取，请选择 JPG、PNG、WebP 或 GIF')
+  const failedCount=files.length-rows.length
+  const warning=heifError?'HEIC / HEIF 照片读取失败，请用支持该格式的 Safari，或先转换为 JPEG。':'支持 JPG、PNG、WebP、GIF 和 HEIC / HEIF 照片。'
+  if(!rows.length)return toast('未导入图片。'+warning,6500)
   rows.forEach(([id,src])=>images.set(id,src))
   if(replaceAt>=0){
    forceHistory=true;checkpoint();index=replaceAt;current().id=rows[0][0];delete current().ratio;layer=-1;tab='style';refresh();changed()
   }else insert(rows.map(([id])=>picture(id)),!!e.target.dataset.end)
-  if(rows.length<files.length)toast('有 '+(files.length-rows.length)+' 张图片无法读取')
+  if(failedCount)toast('已导入 '+rows.length+' 张，另有 '+failedCount+' 张无法读取。'+warning,6500)
   else $('#notice').hidden=true
  }catch{toast('图片导入失败，请尝试较小的文件')}finally{e.target.value='';lock(false)}
 }
