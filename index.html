@@ -211,7 +211,17 @@ dialog[aria-busy] button{pointer-events:none;opacity:.5}
 .saveFile{display:block;text-align:center;background:#5b46cf;color:white;font-weight:600;text-decoration:none;border-radius:12px;padding:14px 10px}
 .rescue{display:block;color:#5743bd;font-size:15px;padding:12px 0}
 img[data-photo]:not([src]){background:linear-gradient(110deg,#8881,#8882)}
-#failure{max-width:90vw;white-space:normal}
+#failure{max-width:94vw;white-space:normal;pointer-events:auto;font-size:14px;line-height:1.55;bottom:12px;padding:10px 14px 5px}
+#failure>div{display:flex;align-items:center;justify-content:center;flex-wrap:wrap}
+#failure button,#failure a{color:white;text-decoration:underline;font-size:14px;padding:0 10px;min-height:40px;display:inline-flex;align-items:center}
+#failure button:hover{background:#ffffff18}
+.draftLink{display:inline-flex;align-items:center;min-height:44px;color:#5039bc;text-decoration:none;padding:7px 12px;margin:4px 6px 4px 0;max-width:100%;overflow-wrap:anywhere}
+#draftRows a{display:flex}
+#editor #failure{position:static;transform:none;width:100%;max-width:none;display:flex;align-items:center;justify-content:center;column-gap:14px;flex-wrap:wrap;padding:3px 12px;border-radius:0;box-shadow:none;flex:none;max-height:27dvh;overflow:auto}
+#editor #failure.spare{background:#765019}
+#editor #failure>div{flex:none}
+#editor #failure button,#editor #failure a{padding:0 7px}
+@media(max-width:670px){#editor #failure{font-size:13px;padding-top:7px}#status:not(:empty){display:flex;margin:0 2px}}
 
 </style>
 </head>
@@ -228,6 +238,12 @@ img[data-photo]:not([src]){background:linear-gradient(110deg,#8881,#8882)}
  <button class="outline" data-a="preview" title="预览" aria-label="预览"><i data-i="eye"></i><span>预览</span></button>
  <button class="solid" data-a="export" title="导出" aria-label="导出"><i data-i="download"></i><span>导出</span></button>
 </header>
+<section id="failure" hidden>
+ <span id="saveIssue" role="alert"></span>
+ <div><button id="retry" type="button">重试保存</button>
+ <a target="_blank" rel="noopener" id="fresh" href="index.html">独立新稿 ↗</a>
+ <button data-a="export" type="button">导出</button></div>
+</section>
 <main>
  <div id="desk">
   <nav class="tool" aria-label="插入">
@@ -246,8 +262,7 @@ img[data-photo]:not([src]){background:linear-gradient(110deg,#8881,#8882)}
 </main>
 </div>
 <div id="preview" hidden></div><button id="leave" hidden data-a="exit">退出预览</button>
-<div id="notice" hidden role="status"></div><div hidden role="alert" id="failure">无法自动保存，请记得导出</div>
-<dialog id="library" aria-labelledby="libraryTitle">
+<div id="notice" hidden role="status"></div><dialog id="library" aria-labelledby="libraryTitle">
 <header><h2 id="libraryTitle">作品管理</h2><button data-cmd="close" aria-label="关闭">关闭</button></header>
 <div id="libraryBody"></div>
 </dialog>
@@ -387,7 +402,8 @@ function words(w,l=null){
 }
 // 编辑器与离线阅读页共用。只激活视口附近的图片，离开时保留原比例。
 function watchPictures(source, remember=()=>{}){
- const active=new Map(),broken=new WeakSet()
+ const active=new Map()
+ let broken=new WeakSet()
  let frame=0,working=false,queue=[],suspended=false
  function schedule(){
   if(!frame)frame=setTimeout(update,32)
@@ -463,16 +479,56 @@ function watchPictures(source, remember=()=>{}){
  document.addEventListener('visibilitychange',()=>{suspended=document.hidden;schedule()})
  window.addEventListener('pageshow',()=>{suspended=false;schedule()})
  schedule()
- return schedule
+ return reset=>{
+  if(reset===true){
+   for(const el of active.keys())if(broken.has(el))release(el)
+   broken=new WeakSet()
+  }
+  schedule()
+ }
 }
-function readStored(id){
- return new Promise((resolve,reject)=>{
-  if(!db)return reject(Error('无法连接草稿库'))
-  const r=db.transaction('media','readonly').objectStore('media').get(id)
-  r.onsuccess=()=>resolve(r.result)
-  r.onerror=()=>reject(r.error)
- })
+// 兼容旧字符串。新图片使用原始二进制，避免把大图一直以 Base64 存在库中。
+async function readStored(id){
+ if(!db)throw new DOMException('草稿库连接中断','InvalidStateError')
+ const t=db.transaction('media','readonly'),r=t.objectStore('media').get(id)
+ await transaction(t)
+ const value=r.result
+ if(value?.bytes instanceof ArrayBuffer)return readURL(new Blob([value.bytes],{type:value.type}))
+ return value instanceof Blob?readURL(value):value
 }
+const localPrefix='picture-story-spare-v1:'
+const validId=id=>typeof id==='string'&&/^[0-9a-f]{32}$/.test(id)
+function spareList(){
+ const rows=[]
+ try{
+  for(let i=0;i<localStorage.length;i++){
+   const key=localStorage.key(i)
+   if(!key?.startsWith(localPrefix))continue
+   const id=key.slice(localPrefix.length)
+   if(!validId(id))continue
+   try{
+    const v=JSON.parse(localStorage.getItem(key))
+    validate(v.p)
+    rows.push({...v,id})
+   }catch{}
+  }
+ }catch{}
+ return rows.sort((a,b)=>b.at-a.at)
+}
+async function draftList(){
+ if(!db)return []
+ const t=db.transaction('draft','readonly')
+ const r=t.objectStore('draft').getAllKeys(IDBKeyRange.bound('work:','work:\uffff'))
+ await transaction(t)
+ const rows=[]
+ for(const key of r.result){
+  if(!validId(key.slice(5)))continue
+  const p=await draftValue(key)
+  if(p?.blocks)rows.push({p,id:key.slice(5)})
+ }
+ return rows
+}
+
 async function sourceFor(id,assets=images){
  const obj=assets.get(id)
  if(obj instanceof Blob)return obj.type.startsWith('image/')?readURL(obj):obj.text()
@@ -605,7 +661,7 @@ function choices(key,label,options){
 function options(obj,value){return Object.entries(obj).map(([v,n])=>'<option value="'+v+'" '+(v==value?'selected':'')+'>'+enc(n)+'</option>').join('')}
 function inspector(){
  const b=current(),w=target()
- if(tab==='page')return '<div class="cols"><div><h2>文章标题</h2><input class="box" aria-label="文章标题" data-key="title" placeholder="未命名作品" value="'+enc(project.title)+'"><label class="field"><span>在正文上方显示标题</span><input type="checkbox" aria-label="在正文上方显示标题" data-key="showTitle" '+(project.showTitle?'checked':'')+'></label>'+paint('bg','页面背景')+'<div id="mini"></div></div><div><hr><h2>作品管理</h2><button class="outline wide" data-a="history">历史备份</button><button class="outline wide" data-a="merge">合并多个 HTML</button><a class="rescue" href="rescue.html" target="_blank" rel="noopener">紧急恢复 · 不加载图片</a><p class="help">样式记忆已开启。每类文字单独记忆，新建空白作品也会沿用。</p><p class="help">共 '+project.blocks.length+' 个块。图片只在本机处理。浏览器可能清理草稿，请定期导出备份。</p><button class="outline wide" data-a="new">'+icon('plus')+'新建空白作品</button><button class="outline wide" data-a="demo">载入示例</button><p class="help">导出的网页可以离线阅读，也可以用「打开」继续编辑。间距和叠压效果请在预览中查看。</p></div></div>'
+ if(tab==='page')return '<div class="cols"><div><h2>文章标题</h2><input class="box" aria-label="文章标题" data-key="title" placeholder="未命名作品" value="'+enc(project.title)+'"><label class="field"><span>在正文上方显示标题</span><input type="checkbox" aria-label="在正文上方显示标题" data-key="showTitle" '+(project.showTitle?'checked':'')+'></label>'+paint('bg','页面背景')+'<div id="mini"></div></div><div><hr><h2>作品管理</h2><button class="outline wide" data-a="history">历史备份</button><button class="outline wide" data-a="merge">合并多个 HTML</button><a class="rescue" href="rescue.html" target="_blank" rel="noopener">紧急恢复 · 不加载图片</a><p class="help">样式记忆已开启。每类文字单独记忆，新建空白作品也会沿用。</p><p class="help">共 '+project.blocks.length+' 个块。图片只在本机处理。浏览器可能清理草稿，请定期导出备份。</p><button class="outline wide" data-a="new">'+icon('plus')+'新建空白作品</button>'+newDraftLink()+'<button class="outline wide" data-a="draftList">独立草稿和备用稿</button><button class="outline wide" data-a="demo">载入示例</button><p class="help">导出的网页可以离线阅读，也可以用「打开」继续编辑。间距和叠压效果请在预览中查看。</p></div></div>'
  let top=''
  if(tab==='gap'){
   top='<h2>'+icon('gap')+'块间距 · '+index+' 与 '+(index+1)+'</h2><div class="grid">'+Object.entries(gaps).map(([v,s])=>'<button data-gap="'+v+'" class="'+(b.gap.kind===v?'on':'')+'">'+s+'</button>').join('')+'</div><p class="help">'+({slim:'用页面背景色隔开 6 像素。',join:'前后两块无缝相接。',space:'留白中可以写一两句转场文字。',over:'前一块偏左，后一块向右上叠压。'})[b.gap.kind]+'<button data-a="preview">预览效果</button></p><div id="mini"></div>'
@@ -729,6 +785,7 @@ function action(a,i){
   case 'undo':return historyStep(back,forward)
   case 'redo':return historyStep(forward,back)
   case 'open':return openMenu()
+  case 'draftList':return runTask(listDrafts)
   case 'history':openMenu();return runTask(historyMenu)
   case 'merge':files=[];openMenu();return chooseFiles(true)
   case 'export':return exportMenu()
@@ -1210,7 +1267,18 @@ async function parseFile(file){
  for(const b of p.blocks)if(b.type==='image'){
   const slice=slices.get(b.id)
   check(!!slice)
-  b.id=uid();data.set(b.id,slice)
+  // 同一份导出文件反复打开时复用 ID。内容不一致的同名图始终分配新 ID。
+  let reusable=false,available=false
+  if(db&&!images.has(b.id)){
+   try{
+    const old=await readStored(b.id)
+    available=old===undefined
+    reusable=typeof old==='string'&&old.length===slice.size&&old===await slice.text()
+   }catch{}
+  }
+  if(reusable)originOf.set(slice,b.id)
+  else if(!available)b.id=uid()
+  data.set(b.id,slice)
  }
  return {p,data}
 }
@@ -1266,9 +1334,37 @@ function chooseFiles(multi){
  const f=$('#file')
  f.value='';f.multiple=true;f.click()
 }
+function newDraftURL(copy){
+ return '?draft='+uid()+(copy?'&copy='+copy:'')
+}
+function draftLink(url,label){
+ return '<a class="outline draftLink" target="_blank" rel="noopener" href="'+enc(url)+'">'+enc(label)+' ↗</a>'
+}
+function newDraftLink(){
+ return '<a class="outline draftLink" data-fresh target="_blank" rel="noopener" href="'+newDraftURL()+'">独立新稿 ↗</a>'
+}
+document.addEventListener('click',e=>{
+ const a=e.target.closest('a[data-fresh]')
+ if(a)a.href=newDraftURL()
+})
+async function listDrafts(){
+ screen('独立草稿和备用稿',newDraftLink()+draftLink('index.html','主草稿')+
+  info('独立稿在新标签中打开，自动保存时不会替换主稿。备用稿是主库写入失败时另存的小副本，打开后会尝试转存为独立稿。')+
+  '<div id="draftRows"></div>')
+ const area=$('#draftRows')
+ const spares=spareList()
+ let rows=[],offline=false
+ try{await ensureDB();rows=await draftList()}catch{offline=true}
+ area.innerHTML=(offline?info('暂时无法读取草稿库。'):'')+
+  spares.map(x=>draftLink(newDraftURL(x.id),'备用 · '+(x.p.title||'未命名')+' · '+new Date(x.at).toLocaleString())).join('')+
+  rows.map(x=>draftLink('?draft='+x.id,(x.p.title||'未命名')+' · '+x.p.blocks.length+' 个块')).join('')+
+  (!offline&&!rows.length&&!spares.length?info('还没有独立草稿或备用稿。'):'')
+}
+
+
 function openMenu(){
  screen('打开作品',btn('one','打开 HTML 继续编辑','solid')+btn('choose','合并多个 HTML')+
-  btn('history','查看历史备份')+info('支持旧版和新版导出的 HTML。合并时可以调整文件顺序，直接下载不会改动当前草稿。'))
+  btn('history','查看历史备份')+'<hr>'+newDraftLink()+btn('drafts','独立草稿和备用稿')+info('支持旧版和新版导出的 HTML。合并时可以调整文件顺序，直接下载不会改动当前草稿。'))
 }
 function exportMenu(){
  const n=project.blocks.filter(b=>b.type==='image').length
@@ -1295,13 +1391,14 @@ function listFiles(){
 }
 async function replaceCurrent(p,assets=new Map()){
  if(!approve())return
- if(dirty&&db&&!(await save()))throw Error('当前稿未保存，请先导出。')
- if(!db&&!project.blocks.length&&!project.title){
+ if(dirty&&!(await save()))throw Error('当前稿未保存，请先导出。')
+ if((!db||!loaded||lockReason)&&!project.blocks.length&&!project.title){
   for(const [key,v] of assets)images.set(key,v)
-  modal.close();load(p);storageError();return
+  modal.close();load(p);await save();return
  }
- if(!db||conflict)throw Error('无法安全备份当前稿，请先导出。')
- for(const [key,v] of assets)images.set(key,v)
+ if(!loaded||lockReason||conflict)throw Error('无法安全备份当前稿，请先导出。')
+ await ensureDB()
+ for(const [key,v] of assets)if(originOf.get(v)!==key)images.set(key,v)
  forceHistory=true
  modal.close()
  load(p)
@@ -1330,8 +1427,8 @@ $('#file').onchange=async e=>{
 }
 let versions=[]
 async function historyMenu(){
- if(!db)throw Error('草稿库暂时不可用')
- versions=await draftValue('history')||[]
+ await ensureDB()
+ versions=await draftValue(historyKey)||[]
  screen('历史备份',info('保存修改前的版本，连续编辑时约每分钟保留一次。切换作品前单独备份，最多保留 12 份。恢复时会先保留当前稿。')+
   (versions.length?versions.map(({p,at},i)=>'<div class="version"><strong>'+enc(p.title||'未命名作品')+'</strong>'+info(new Date(at).toLocaleString()+' · '+p.blocks.length+' 个块')+
     btn('backup:'+i,'导出副本')+btn('restore:'+i,'恢复此版')+'</div>').join(''):info('暂时没有历史备份。'))+
@@ -1375,6 +1472,7 @@ modal.addEventListener('click',e=>{
     if(area.querySelector('a'))area.querySelector('a').addEventListener('click',()=>hit.classList.add('sent'))
     break
    case 'join':case 'edit':await importFiles(cmd==='edit');break
+   case 'drafts':return listDrafts()
    case 'history':return historyMenu()
    case 'backup':await prepareFile(versions[i].p,'smooth','-备份-'+versions[i].at,area);break
    case 'restore':{
@@ -1385,29 +1483,60 @@ modal.addEventListener('click',e=>{
  })
 })
 
-// 旧版 v1 库保留原结构。历史只存排版快照，图片 ID 指向只追加的媒体。
+// current 是旧版主稿。独立草稿只使用自己的键，绝不覆盖主稿。
 const DB_NAME='picture-story-editor-v1'
+const params=new URLSearchParams(location.search)
+const workId=params.get('draft'),copyId=params.get('copy')
+const ownId=validId(workId)?workId:null
+const currentKey=ownId?'work:'+ownId:'current',historyKey=ownId?'history:'+ownId:'history'
+const spareId=uid(),originOf=new WeakMap()
 let db,failed=false,timer,revision=0,saving=null,dirty=false,baseline,forceHistory=false,conflict=false
+let untouched=false,loaded=false,opening=null,resetTimer,lockReason='',spareRevision=-1,initDone=false,historyPaused=false
 function status(s){
- $('#status').innerHTML=(s==='已自动保存'?icon('check'):'')+'<span>'+enc(s)+'</span>'
+ const el=$('#status')
+ el.innerHTML=(s.startsWith('已自动保存')?icon('check'):'')+'<span>'+enc(s)+'</span>'
+ el.title=s;el.setAttribute('aria-label',s)
 }
-function storageError(){
+function classify(e){
+ if(conflict)return '另一页已更新这份草稿，已阻止覆盖'
+ if(lockReason)return lockReason
+ switch(e?.name){
+  case 'QuotaExceededError':return '浏览器存储空间不足'
+  case 'NotAllowedError':case 'SecurityError':return '浏览器不允许此页使用本机存储'
+  case 'DataCloneError':case 'DataError':return '浏览器无法保存这份素材'
+  case 'NotReadableError':case 'NotFoundError':return '无法读取素材或草稿库'
+  case 'TimeoutError':return '连接草稿库超时'
+  case 'UnknownError':return '浏览器存储暂时不可用'
+  case 'InvalidStateError':case 'AbortError':return '草稿库连接中断'
+  default:return '自动保存未完成'
+ }
+}
+function storageError(e){
  failed=true
- $('#failure').textContent=conflict?'另一标签已更新草稿。请先导出本页副本。':'无法自动保存，请先导出作品'
- $('#failure').hidden=!$('#preview').hidden;status('未保存')
+ const safe=dirty&&spareRevision===revision
+ const reason=classify(e)
+ $('#saveIssue').textContent=reason+'。'+(safe?'本次修改已另存备用稿，可从「打开」找回。':dirty?'本次修改未保存，请先导出。':lockReason||conflict?'请打开独立新稿。':'请重试，或打开独立新稿。')
+ $('#failure').classList.toggle('spare',safe)
+ $('#retry').hidden=conflict||!!lockReason
+ $('#failure').hidden=!$('#preview').hidden
+ status(safe?'已存备用稿':dirty?'未保存':'保存暂停')
+}
+function clearFailure(){
+ failed=false;$('#failure').hidden=true
+ status(historyPaused?'已自动保存 · 历史暂停':ownId?'已自动保存 · 独立稿':'已自动保存')
 }
 function connect(existingOnly=false){
  return new Promise((resolve,reject)=>{
   let stopped=false
   function stop(e){stopped=true;clearTimeout(limit);reject(e)}
-  const limit=setTimeout(()=>stop(Error('打开草稿超时')),12000)
+  const limit=setTimeout(()=>stop(new DOMException('打开草稿超时','TimeoutError')),12000)
   const r=indexedDB.open(DB_NAME)
   r.onupgradeneeded=()=>{
    if(existingOnly||stopped){r.transaction.abort();return}
    r.result.createObjectStore('draft');r.result.createObjectStore('media')
   }
   r.onerror=()=>stop(r.error)
-  r.onblocked=()=>stop(Error('草稿数据库暂时不可用'))
+  r.onblocked=()=>stop(new DOMException('草稿库暂时不可用','InvalidStateError'))
   r.onsuccess=()=>{
    clearTimeout(limit)
    if(stopped||r.result.version!==1){r.result.close();stop(Error('未识别的数据库版本'));return}
@@ -1417,7 +1546,9 @@ function connect(existingOnly=false){
 }
 function transaction(t){
  return new Promise((resolve,reject)=>{
-  t.oncomplete=resolve;t.onabort=()=>reject(t.error||Error('写入中断'))
+  let cause
+  t.addEventListener('error',e=>{cause=e.target.error},{once:true})
+  t.oncomplete=resolve;t.onabort=()=>reject(cause||t.error||new DOMException('事务中断','AbortError'))
  })
 }
 async function draftValue(key){
@@ -1426,87 +1557,276 @@ async function draftValue(key){
  return r.result
 }
 async function restore(){
- const p=await draftValue('current')
+ const p=await draftValue(currentKey)
  if(p===undefined)return null
  validate(p)
  return readFormats(p)
 }
-function queueSave(){
- dirty=true;revision++;clearTimeout(timer)
- if(!db||conflict)return storageError()
- status('保存中…');timer=setTimeout(save,450)
+const transient=e=>['InvalidStateError','AbortError','UnknownError','TimeoutError','TransactionInactiveError'].includes(e?.name)
+function disconnect(){
+ const old=db
+ db=null
+ if(old){old.onclose=old.onversionchange=null;old.close()}
 }
-async function commit(){
- const n=revision,p=clone(project),archive=forceHistory
- const ids=validate(p),assets=new Map(images)
- // 每次只把一张新增图从 File 转为原格式。事务失败时旧稿仍能引用原图片。
- for(const id of ids)if(assets.has(id)){
-  const value=await sourceFor(id,assets)
-  checkURL(value)
-  const t=db.transaction('media','readwrite')
-  t.objectStore('media').add(value,id)
-  await transaction(t)
-  images.delete(id)
+async function ensureDB(){
+ if(db)return db
+ if(!opening)opening=(async()=>{
+  const handle=await connect(loaded&&baseline!==undefined)
+  db=handle
+  handle.onversionchange=handle.onclose=()=>{
+   if(db!==handle)return
+   disconnect()
+   if(initDone&&!conflict&&!lockReason){
+    status('正在重连…')
+    clearTimeout(resetTimer)
+    resetTimer=setTimeout(retrySave,700)
+   }
+  }
+  return handle
+ })().finally(()=>{opening=null})
+ return opening
+}
+async function withRetry(task){
+ for(let attempt=0;;attempt++){
+  try{
+   await ensureDB()
+   return await task()
+  }catch(e){
+   if(conflict||lockReason||!transient(e)||attempt>=1)throw e
+   disconnect()
+   await new Promise(resolve=>setTimeout(resolve,300))
+  }
  }
- const tx=db.transaction('draft','readwrite')
- const done=transaction(tx),store=tx.objectStore('draft')
- const current=store.get('current'),history=store.get('history')
+}
+function queueSave(){
+ untouched=false;dirty=true;revision++;clearTimeout(timer)
+ if(failed)storageError(lastError)
+ else status('保存中…')
+ timer=setTimeout(save,450)
+}
+function binaryImage(src){
+ const pieces=[],header=src.indexOf(',')+1
+ for(let i=header;i<src.length;i+=131072){
+  const text=atob(src.slice(i,i+131072)),part=new Uint8Array(text.length)
+  for(let j=0;j<text.length;j++)part[j]=text.charCodeAt(j)
+  pieces.push(part)
+ }
+ return new Blob(pieces,{type:src.slice(5,src.indexOf(';'))})
+}
+// 不覆盖同 ID 的旧素材。重试或重复导入时，只有内容相同才能复用。
+async function storeAsset(id,asset){
+ let value=asset
+ if(!(asset instanceof Blob&&asset.type.startsWith('image/'))){
+  const src=asset instanceof Blob?await asset.text():asset
+  checkURL(src)
+  value=binaryImage(src)
+ }
+ const add=async v=>{
+  const t=db.transaction('media','readwrite')
+  t.objectStore('media').add(v,id)
+  await transaction(t)
+ }
+ // 非持久 WebKit 有时拒绝在 IndexedDB 存 Blob，因此常规图片直接保存字节。
+ const bytes=async()=>({type:value.type,bytes:await value.arrayBuffer()})
+ const useBlob=value.size>4*1024*1024
+ try{await add(useBlob?value:await bytes())}
+ catch(e){
+  if(e.name==='ConstraintError'){
+   if(await readStored(id)!==await readURL(value))throw e
+  }else if(useBlob&&(['DataCloneError','NotSupportedError'].includes(e.name)||
+            e.name==='UnknownError'&&/blob|file/i.test(e.message))){
+   await add(await bytes())
+  }else throw e
+ }
+ if(images.get(id)===asset)images.delete(id)
+}
+async function writeLayout(p,archive,withHistory){
  const serial=JSON.stringify(p)
- history.onsuccess=()=>{
+ const tx=db.transaction('draft','readwrite'),store=tx.objectStore('draft')
+ const done=transaction(tx),current=store.get(currentKey)
+ const history=withHistory?store.get(historyKey):null
+ let cause
+ ;(history||current).onsuccess=()=>{
   try{
    const old=current.result,raw=JSON.stringify(old)
    if(raw!==baseline){conflict=true;tx.abort();return}
-   const rows=history.result||[],now=Date.now()
-   if(old&&raw!==serial&&(archive||!rows.length||now-rows[0].at>=60000)){
-    rows.unshift({at:now,p:old})
-    store.put(rows.slice(0,12),'history')
+   if(history&&old&&raw!==serial){
+    const rows=history.result||[],now=Date.now()
+    if(archive||!rows.length||now-rows[0].at>=60000){
+     rows.unshift({at:now,p:old})
+     store.put(rows.slice(0,12),historyKey)
+    }
    }
-   store.put(p,'current')
-  }catch{tx.abort()}
+   store.put(p,currentKey)
+  }catch(e){cause=e;tx.abort()}
  }
- await done
+ try{await done}catch(e){throw cause||e}
  baseline=serial
- failed=false;$('#failure').hidden=true
- if(revision===n){forceHistory=false;dirty=false;status('已自动保存')}
 }
+async function commit(){
+ if(conflict||lockReason)throw Error('禁止覆盖')
+ const n=revision,p=clone(project),archive=forceHistory
+ const ids=validate(p),assets=new Map(images)
+ for(const id of ids)if(assets.has(id))await storeAsset(id,assets.get(id))
+ try{
+  await writeLayout(p,archive,true)
+  historyPaused=false
+ }catch(e){
+  // 普通改字遇到配额不足，保留全部旧历史，单独提交本次修改。
+  // 进入新作品、恢复旧版等操作必须先留存旧稿。
+  if(e.name!=='QuotaExceededError'||archive||conflict)throw e
+  await writeLayout(p,false,false)
+  historyPaused=true
+ }
+ if(revision===n){forceHistory=false;dirty=false;clearFailure()}
+}
+// 仅当主库写入失败时，另存有大小上限的副本。旧图仍引用主库，未落库的新图必须全部放得下。
+async function saveSpare(){
+ const n=revision,p=clone(project),assets=new Map(images),pending=[]
+ const ids=validate(p)
+ let budget=2000000-JSON.stringify(p).length
+ for(const id of ids)if(assets.has(id)){
+  const a=assets.get(id)
+  if((a instanceof Blob?a.size:a.length)>budget)return
+  const value=await sourceFor(id,assets)
+  checkURL(value)
+  budget-=value.length
+  if(budget<0)return
+  pending.push([id,value])
+ }
+ if(n!==revision||budget<0)return
+ const text=JSON.stringify({at:Date.now(),p,pending})
+ localStorage.setItem(localPrefix+spareId,text)
+ if(localStorage.getItem(localPrefix+spareId)===text)spareRevision=n
+}
+let lastError
 async function save(){
  clearTimeout(timer)
- if(!db||!project||conflict)return false
+ if(!project)return false
  if(saving)return saving
- if(!dirty)return true
+ if(!dirty)return !failed
+ let attempted=revision
  saving=(async()=>{
   try{
-   while(dirty)await commit()
+   while(dirty){
+    attempted=revision
+    if(conflict||lockReason)throw lastError||Error('原稿尚未读出')
+    if(!loaded)await withRetry(async()=>{
+     // 启动失败后如果用户已经编辑，只能写入经确认不存在旧稿的空位置。
+     const old=await draftValue(currentKey)
+     if(old!==undefined||copyId){
+      lockReason='重连后发现原稿，已保护原稿'
+      throw Error(lockReason)
+     }
+     loaded=true;baseline=undefined
+    })
+    await withRetry(commit)
+   }
    return true
-  }catch(e){storageError();return false}
-  finally{saving=null}
+  }catch(e){
+   lastError=e
+   try{await saveSpare()}catch{}
+   storageError(e)
+   return false
+  }
  })()
- return saving
+ try{return await saving}
+ finally{
+  saving=null
+  // 保存旧大图期间若又修改过，确保最新一次修改仍有自己的保存机会。
+  if(dirty&&revision!==attempted){clearTimeout(timer);timer=setTimeout(save,450)}
+ }
 }
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&dirty)save()})
+function getSpare(){
+ const item=spareList().find(x=>x.id===copyId)
+ if(!item){lockReason='未找到这份备用稿';throw Error(lockReason)}
+ const p=readFormats(item.p)
+ const pending=new Map(item.pending)
+ for(const [id,src] of pending){check(validId(id));checkURL(src)}
+ return {p,pending}
+}
+async function readInitial(){
+ const raw=await draftValue(currentKey)
+ const before=JSON.stringify(raw)
+ let p
+ if(raw!==undefined){
+  try{validate(raw);p=readFormats(raw)}
+  catch(e){lockReason='原稿格式无法读取，已保护原稿';throw e}
+ }else if(ownId&&validId(copyId)){
+  const copy=getSpare()
+  p=copy.p
+  for(const id of validate(p))if(!copy.pending.has(id)){
+   const t=db.transaction('media','readonly'),r=t.objectStore('media').count(id)
+   await transaction(t)
+   if(!r.result){lockReason='备用稿需要的原图已不可用';throw Error(lockReason)}
+  }
+  if(!dirty)for(const [id,src] of copy.pending)images.set(id,src)
+ }else p=ownId?blank():demo()
+ // 连接尚未恢复时用户可能已经打字，不能拿旧稿替换屏幕内容。
+ if(dirty){lockReason='原稿读取期间已有新编辑，已保护原稿';throw Error(lockReason)}
+ baseline=before;loaded=true;project=p
+ untouched=raw===undefined&&!copyId
+ if(untouched){
+  failed=false;$('#failure').hidden=true
+  status(ownId?'独立新稿':'示例 · 编辑后自动保存')
+ }else if(raw===undefined)queueSave()
+ else clearFailure()
+}
+function paintProject(){
+ layer=current()?.items?.length?0:-1
+ refresh();lock(false)
+}
+let retrying=false
+async function retrySave(){
+ if(retrying||conflict||lockReason||!initDone)return
+ retrying=true
+ try{
+  if(!loaded&&!dirty){
+   await withRetry(readInitial)
+   paintProject()
+  }else if(dirty)await save()
+  else{
+   await withRetry(async()=>{
+    if(JSON.stringify(await draftValue(currentKey))!==baseline){conflict=true;throw Error('版本冲突')}
+   })
+   clearFailure()
+   if(untouched)status(ownId?'独立新稿':'示例 · 编辑后自动保存')
+  }
+  updatePhotos(true)
+ }catch(e){lastError=e;storageError(e)}
+ finally{retrying=false}
+}
+$('#retry').onclick=retrySave
+$('#fresh').href=newDraftURL()
+$('#fresh').addEventListener('click',()=>{$('#fresh').href=newDraftURL()})
+function resume(){if(initDone&&(failed||!db))retrySave()}
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(dirty)save()}else resume()})
+window.addEventListener('pageshow',resume)
 window.addEventListener('pagehide',()=>{if(dirty)save()})
 async function init(){
  try{
-  db=await connect()
-  db.onversionchange=()=>{db.close();db=null;storageError()}
-  db.onclose=()=>{db=null;storageError()}
-  const stored=await draftValue('current')
-  baseline=JSON.stringify(stored)
-  if(stored!==undefined){
-   validate(stored)
-   project=readFormats(stored)
-   status('已自动保存')
-  }else{
-   project=demo();queueSave()
+  if(workId!==null&&!ownId||copyId!==null&&(!ownId||!validId(copyId))){
+   lockReason='草稿地址不完整，已保护原稿';throw Error(lockReason)
   }
- }catch{
-  // 读取失败绝不把空白稿或示例写回。
-  db?.close();db=null
-  project=blank();storageError()
-  $('#failure').textContent='无法读取原稿，已暂停写入。请在「页面设置」中打开紧急恢复。'
+  await withRetry(readInitial)
+ }catch(e){
+  lastError=e
+  project=blank()
+  // 如果主库暂时无法打开，仍可查看自带全部素材的备用稿。
+  if(!lockReason&&ownId&&validId(copyId)){
+   try{
+    const copy=getSpare()
+    if([...validate(copy.p)].every(id=>copy.pending.has(id))){
+     project=copy.p
+     for(const [id,src] of copy.pending)images.set(id,src)
+     loaded=true;dirty=true;spareRevision=revision
+    }
+   }catch{}
+  }
+  storageError(e)
  }
- layer=current()?.items?.length?0:-1
- refresh();lock(false)
+ initDone=true
+ paintProject()
 }
 init()
 

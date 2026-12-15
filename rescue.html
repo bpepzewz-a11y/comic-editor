@@ -48,7 +48,7 @@ button:disabled{opacity:.5}
 <small>图文编辑器　/　只读模式</small>
 <h1>紧急恢复</h1>
 <p>从当前浏览器导出作品。这里不会播放动图、修改草稿或新建数据库。</p>
-<div id="state" role="status">正在查找已有草稿…</div>
+<p><a id="fresh" target="_blank" rel="noopener">独立新稿 ↗</a></p><div id="state" role="status">正在查找已有草稿…</div>
 <section id="choices" hidden>
 <label>选择要保存的版本<select id="version"></select></label>
 <label>导出范围<select id="range"></select></label>
@@ -159,14 +159,48 @@ function watchPictures(source, remember=()=>{}){
  return schedule
 }
 
-function readStored(id){
- return new Promise((resolve,reject)=>{
-  if(!db)return reject(Error('无法连接草稿库'))
-  const r=db.transaction('media','readonly').objectStore('media').get(id)
-  r.onsuccess=()=>resolve(r.result)
-  r.onerror=()=>reject(r.error)
- })
+// 兼容旧字符串。新图片使用原始二进制，避免把大图一直以 Base64 存在库中。
+async function readStored(id){
+ if(!db)throw new DOMException('草稿库连接中断','InvalidStateError')
+ const t=db.transaction('media','readonly'),r=t.objectStore('media').get(id)
+ await transaction(t)
+ const value=r.result
+ if(value?.bytes instanceof ArrayBuffer)return readURL(new Blob([value.bytes],{type:value.type}))
+ return value instanceof Blob?readURL(value):value
 }
+const localPrefix='picture-story-spare-v1:'
+const validId=id=>typeof id==='string'&&/^[0-9a-f]{32}$/.test(id)
+function spareList(){
+ const rows=[]
+ try{
+  for(let i=0;i<localStorage.length;i++){
+   const key=localStorage.key(i)
+   if(!key?.startsWith(localPrefix))continue
+   const id=key.slice(localPrefix.length)
+   if(!validId(id))continue
+   try{
+    const v=JSON.parse(localStorage.getItem(key))
+    validate(v.p)
+    rows.push({...v,id})
+   }catch{}
+  }
+ }catch{}
+ return rows.sort((a,b)=>b.at-a.at)
+}
+async function draftList(){
+ if(!db)return []
+ const t=db.transaction('draft','readonly')
+ const r=t.objectStore('draft').getAllKeys(IDBKeyRange.bound('work:','work:\uffff'))
+ await transaction(t)
+ const rows=[]
+ for(const key of r.result){
+  if(!validId(key.slice(5)))continue
+  const p=await draftValue(key)
+  if(p?.blocks)rows.push({p,id:key.slice(5)})
+ }
+ return rows
+}
+
 async function sourceFor(id,assets=images){
  const obj=assets.get(id)
  if(obj instanceof Blob)return obj.type.startsWith('image/')?readURL(obj):obj.text()
@@ -354,21 +388,33 @@ async function draftValue(key){
 
 const images=new Map()
 const rows=[]
+function freshURL(){$('#fresh').href='index.html?draft='+Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('')}
+freshURL()
+$('#fresh').addEventListener('click',freshURL)
 async function rescue(){
- if(typeof indexedDB.databases!=='function')throw Error('此浏览器不能安全列出数据库。请使用原设备的 Safari。')
- const found=(await indexedDB.databases()).some(d=>d.name===DB_NAME&&d.version===1)
- if(!found)throw Error('当前浏览环境没有检测到作品库。')
- db=await connect()
- db.onversionchange=()=>db.close()
- const current=await draftValue('current'),history=await draftValue('history')
- if(current)rows.push({p:current})
- if(Array.isArray(history))rows.push(...history)
+ let warning=''
+ try{
+  if(typeof indexedDB.databases!=='function')throw Error('此浏览器不能安全列出数据库。请使用原设备的 Safari。')
+  const found=(await indexedDB.databases()).some(d=>d.name===DB_NAME&&d.version===1)
+  if(!found)throw Error('当前浏览环境没有检测到作品库。')
+  db=await connect()
+  db.onversionchange=()=>db.close()
+  const current=await draftValue('current'),history=await draftValue('history')
+  if(current)rows.push({p:current})
+  if(Array.isArray(history))rows.push(...history)
+  for(const item of await draftList()){
+   rows.push({...item,label:'独立草稿'})
+   for(const v of await draftValue('history:'+item.id)||[])rows.push({...v,label:'独立稿历史'})
+  }
+ }catch(e){warning=e.message}
+ for(const item of spareList())rows.push({...item,label:'备用稿'})
+ if(!rows.length&&warning)throw Error(warning)
  if(!rows.length)throw Error('库中没有已保存的草稿。')
- rows.forEach(({p,at},i)=>{
-  const who=at?new Date(at).toLocaleString():'当前草稿'
+ rows.forEach(({p,at,label},i)=>{
+  const who=[label,at?new Date(at).toLocaleString():''].filter(Boolean).join(' · ')||'当前草稿'
   $('#version').add(new Option(who+' · '+(p?.title||'未命名作品'),i))
  })
- $('#state').textContent=''
+ $('#state').textContent=warning
  $('#choices').hidden=false
  ranges()
 }
@@ -397,7 +443,7 @@ $('#make').onclick=async()=>{
  controls.forEach(n=>n.disabled=true)
  try{
   const part=range==='all'?p:{...p,blocks:p.blocks.slice(start,start+5),showTitle:start===0&&p.showTitle}
-  await prepareFile(part,'smooth','-恢复'+(range==='all'?'':'-'+String(start+1).padStart(4,'0')),$('#out'))
+  await prepareFile(part,'smooth','-恢复'+(range==='all'?'':'-'+String(start+1).padStart(4,'0')),$('#out'),new Map(rows[Number($('#version').value)].pending||[]))
  }finally{controls.forEach(n=>n.disabled=false)}
 }
 rescue().catch(e=>$('#state').textContent=e.message)
