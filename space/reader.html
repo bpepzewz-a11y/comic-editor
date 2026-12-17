@@ -179,6 +179,10 @@ a.brand{color:inherit;text-decoration:none}
 #panel a{color:var(--green)}
 @media(max-width:500px){#top button{min-width:39px;padding:0 8px}#top{gap:0}#name{font-size:14px}}
 @media(max-width:374px){#top button{min-width:36px;padding:0 6px}}
+#name{min-width:0}
+#panel details summary{cursor:pointer;min-height:44px;color:var(--green);line-height:44px}
+#top [data-act=refresh]{color:var(--green)}
+@media(max-width:374px){#top{padding-left:2px;padding-right:2px}#top button{min-width:38px;padding:0 5px}#top #name{margin:0 2px}}
 </style></head>
 <body>
 <noscript>请使用支持 JavaScript 的浏览器打开查看器。iPad 请用 Safari 打开已发布的查看器网址。</noscript>
@@ -267,6 +271,7 @@ a.brand{color:inherit;text-decoration:none}
 <div id="top" class="chrome bar">
 <button data-act="back" aria-label="返回书架"><i data-i="back"></i><span>书架</span></button>
 <strong id="name"></strong><button id="editDraft" hidden title="返回编辑" aria-label="返回编辑"><svg class="ico" viewBox="0 0 24 24"><path d="M4 16l12-12q2-2 4 0t0 4L8 20l-5 1zM14 6l4 4"/></svg><span>编辑</span></button>
+<button data-act="refresh" aria-label="刷新图片" title="刷新图片，保留阅读位置"><i data-i="refresh"></i><span>刷新图片</span></button>
 <button data-act="play"></button><button data-act="theme" aria-label="夜间模式"></button>
 <button data-act="prefs" aria-label="阅读设置" title="阅读设置"><i data-i="tune"></i></button>
 <button data-act="expand" aria-label="沉浸阅读" title="沉浸阅读"><i data-i="expand"></i></button>
@@ -278,6 +283,7 @@ a.brand{color:inherit;text-decoration:none}
 <button data-act="toc" id="where" title="跳转"></button></div>
 </div>
 <dialog id="modal" aria-labelledby="modalName"><div class="modalHead"><h2 id="modalName"></h2><button data-act="close" aria-label="关闭"><i data-i="close"></i></button></div><div id="panel"></div></dialog>
+<input type="file" id="reconnect" multiple accept=".html,.htm,text/html" hidden>
 <input type="file" id="choose" multiple accept=".html,.htm,text/html" hidden>
 <div id="notice" role="status" hidden></div>
 <div id="drop" hidden>松开即可打开 HTML 文件</div>
@@ -350,6 +356,21 @@ function validate(p){
  return ids
 }
 ;
+// 重试时允许切换读取方式。停止阅读和跳转时释放 FileReader。
+function fileRead(blob,signal,asURL=false){
+ return new Promise((resolve,reject)=>{
+  const r=new FileReader()
+  const cancel=()=>{r.abort();reject(new DOMException('已取消','AbortError'))}
+  if(signal?.aborted)return cancel()
+  r.onload=()=>resolve(r.result)
+  r.onerror=()=>reject(r.error)
+  r.onabort=()=>reject(new DOMException('已取消','AbortError'))
+  r.onloadend=()=>signal?.removeEventListener('abort',cancel)
+  if(asURL)r.readAsDataURL(blob)
+  else r.readAsText(blob)
+  signal?.addEventListener('abort',cancel,{once:true})
+ })
+}
 // 仅识别编辑器写出的图片标记和工程数据。全程把 HTML 当字节处理。
 const {scanBook, readPhoto,dimensions} = (() => {
  const marker = '<script id="project" type="application/json">'
@@ -367,12 +388,13 @@ const {scanBook, readPhoto,dimensions} = (() => {
   return out
  }
  // 解码按四字符边界分片。只对即将显示的图片读取完整字节。
- async function readPhoto(asset,signal){
+ async function readPhoto(asset,signal,retrying=false){
   const parts=[], step=524288
   let size=0
   for(let i=0;i<asset.slice.size;i+=step){
    active(signal)
-   const part=await asset.slice.slice(i,i+step).text()
+   const piece=asset.slice.slice(i,i+step)
+   const part=await (!retrying&&typeof FileReader!=='undefined'&&piece instanceof Blob?fileRead(piece,signal):piece.text())
    active(signal)
    const bytes=decode(part)
    size+=bytes.length
@@ -481,7 +503,8 @@ const {scanBook, readPhoto,dimensions} = (() => {
      const {id,type,begin}=pending, len=start+stop-begin
      ensure(len>=16&&len%4===0&&!data.has(id))
      const pad=(stop?b[stop-1]:prev)===61?((stop>=2?b[stop-2]:stop?prev:prev2)===61?2:1):0
-     const asset={type,size:len/4*3-pad,slice:file.slice(begin,start+stop)}
+     // 保留源文件与字节区间，反复翻页时不依赖常驻的嵌套 Blob 切片。
+     const asset={type,size:len/4*3-pad,slice:{size:len,slice:(a,b)=>file.slice(begin+a,begin+Math.min(len,b))}}
      const head=pending.head||decode(ascii.decode(b.subarray(at,at+Math.min(len,4096))))
      await dimensions(asset,head,signal)
      data.set(id,asset)
@@ -672,6 +695,7 @@ const stories = (() => {
 ;
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)]
 const paths={
+ refresh:'M20 4v6h-6M4 20v-6h6M4.6 9a8 8 0 0 1 14-2l1.4 3M19.4 15a8 8 0 0 1-14 2L4 14',
  help:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 9a3 3 0 1 1 4 3c-.8.4-1 1-1 2M12 17h.01',
  moon:'M21 14A9.5 9.5 0 0 1 10 3a9.5 9.5 0 1 0 11 11Z',
  sun:'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
@@ -804,6 +828,40 @@ function selected(files,more=false){
  chapters.push(...added);queuePanel()
 }
 choose.onchange=()=>{const files=[...choose.files];choose.value='';selected(files,queueMode)}
+// 系统收回文件读取授权时才需要再次选原文件。校验所有章节后再一起替换读取来源。
+const reconnect=$('#reconnect')
+reconnect.onchange=async()=>{
+ const items=[...reconnect.files],active=book
+ reconnect.value=''
+ if(!items.length||!active?.sources||opening)return
+ const selected=[]
+ for(const source of active.sources){
+  const index=items.findIndex(f=>f.name===source.name&&f.size===source.size)
+  if(index<0)return toast('请选原来的 HTML 文件，多章连读时请一起选中所有章节',3900)
+  selected.push(items.splice(index,1)[0])
+ }
+ if(items.length)return toast('所选章节数量不符，已保留当前内容')
+ const job=opening=new AbortController(),parts=[]
+ try{
+  show('重新连接原文件','<p>正在核对作品和章节，请稍候…</p><button data-act="close" class="wide outline">取消</button>')
+  for(const file of selected){
+   const {p,data}=await scanBook(file,()=>{},job.signal)
+   validate(p)
+   parts.push({name:file.name.replace(/\.html?$/i,''),p,data})
+  }
+  const next=assemble(active.id,parts)
+  // 文件名、长度、排版、各图标识与尺寸均须一致。失败或取消时原对象仍可用。
+  if(JSON.stringify(next.p)!==JSON.stringify(active.p))throw Error()
+  if(job.signal.aborted||book!==active)return
+  for(const row of images)row.asset=active.p.blocks[row.block].asset=next.p.blocks[row.block].asset
+  dismiss()
+  refreshPhotos()
+ }catch{
+  if(!job.signal.aborted){
+   dismiss();toast('无法核对原文件，已保留当前阅读位置',3500)
+  }
+ }finally{if(opening===job)opening=null}
+}
 async function openBooks(files){
  if(opening)return
  const job=opening=new AbortController(),parts=[],total=files.reduce((n,f)=>n+f.size,0)||1
@@ -827,30 +885,43 @@ async function openBooks(files){
    done+=file.size
   }
   const next=assemble(fileKey(files),parts)
+  next.sources=files.map(({name,size})=>({name,size}))
   chapters=[];dismiss();enter(next)
  }catch(e){
   if(!job.signal.aborted)show('未能打开','<p>'+enc(failed)+'</p><p>'+enc(e.name==='Error'?e.message:'文件可能不完整，请选择图文编辑器导出的原始 HTML。')+'</p><button class="solid wide" data-act="'+(files.length>1?'adjust':'open')+'">'+(files.length>1?'返回章节列表':'重新选择')+'</button>')
  }finally{if(opening===job)opening=null}
 }
 ;
-// 一个阅读实例拥有自己的分片、活动图片和任务队列。离开时停止所有未完成的准备工作。
+// 一个阅读实例拥有自己的分片、活动图片和任务队列。离开后即使旧任务完成，也不会再改动界面。
 function makePlayer(images){
- const live=new Map(),broken=new Set(),MiB=1024*1024
+ const live=new Map(),errors=new Map(),MiB=1024*1024
  let jobs=[],inFlight=0,disposed=false,slow=0,plan=new Map()
+ let start=0,end=-1,fast=false,recoverUntil=0,wake=0
+ const visible=i=>i>=start&&i<=end
+ const shown=n=>!disposed&&live.get(n.i)===n
  function unload(node){
+  const {el}=node
+  el.onload=el.onerror=null
+  el.removeAttribute('src')
   if(node.url){URL.revokeObjectURL(node.url);node.url=null}
-  node.el.removeAttribute('src')
   if(node.canvas){node.canvas.remove();node.canvas.width=0;node.canvas=null}
  }
  function drop(i){
   const node=live.get(i)
   if(!node)return
-  live.delete(i);node.ctrl.abort();unload(node)
+  live.delete(i)
+  node.ctrl.abort()
+  unload(node)
+  node.blob=null
  }
- function shown(node){return live.get(node.i)===node&&!disposed}
+ function forget(i){
+  const fail=errors.get(i)
+  if(!fail)return
+  clearTimeout(fail.timer);fail.btn?.remove()
+  errors.delete(i)
+ }
  function freeze(node){
   const {el}=node
-  // 动图切到静帧，只保留一张受限尺寸的画布。关闭静帧模式后重新挂载原始图片。
   if(!el.naturalWidth||node.canvas)return
   const ratio=Math.min(1,1800/Math.max(el.naturalWidth,el.naturalHeight))
   const c=document.createElement('canvas')
@@ -860,84 +931,148 @@ function makePlayer(images){
   if(!ctx)throw Error()
   ctx.drawImage(el,0,0,c.width,c.height)
   c.style.cssText='position:absolute;inset:0;width:100%;height:100%;pointer-events:none'
+  unload(node)
   el.after(c);node.canvas=c
-  el.removeAttribute('src')
-  if(node.url){URL.revokeObjectURL(node.url);node.url=null}
  }
- function display(node){
-  const {el,ctrl}=node
+ // 撤销或超时立即归还队列名额。未决的系统读取即使稍后成功，也不再被采用。
+ function bounded(node,task,wait){
+  const {signal}=node.ctrl
   return new Promise((resolve,reject)=>{
-   const end=err=>{
-    ctrl.signal.removeEventListener('abort',cancel)
-    el.onload=el.onerror=null
-    if(err)reject(err);else resolve()
+   const finish=(callback,value)=>{
+    clearTimeout(timer)
+    signal.removeEventListener('abort',cancel)
+    callback(value)
    }
-   const cancel=()=>end(new DOMException('已取消','AbortError'))
-   ctrl.signal.addEventListener('abort',cancel,{once:true})
-   el.onload=()=>end()
-   el.onerror=()=>end(Error())
-   node.url=URL.createObjectURL(node.blob)
-   el.src=node.url
+   const cancel=()=>finish(reject,new DOMException('已取消','AbortError'))
+   const timer=setTimeout(()=>finish(reject,new DOMException('读取超时','TimeoutError')),wait)
+   if(signal.aborted)return cancel()
+   signal.addEventListener('abort',cancel,{once:true})
+   Promise.resolve().then(()=>{if(signal.aborted)throw new DOMException('已取消','AbortError');return task()})
+    .then(v=>finish(resolve,v),e=>finish(reject,e))
   })
  }
- function failure(i){
-  drop(i);broken.add(i)
-  const btn=document.createElement('button')
+ function display(node,inline){
+  // 每次挂载都使用新的 img，旧地址撤销时排队的 error 不能发给下一次读取。
+  const row=images[node.i],el=document.createElement('img')
+  el.alt='';el.decoding='async';el.style.cssText=node.el.style.cssText
+  node.el.replaceWith(el)
+  node.el=row.el=el
+  return new Promise((resolve,reject)=>{
+   el.onload=()=>el.naturalWidth?resolve():reject(Error('图片为空'))
+   el.onerror=()=>reject(Error('图片解码失败'))
+   if(inline)el.src=inline
+   else el.src=node.url=URL.createObjectURL(node.blob)
+  }).finally(()=>{el.onload=el.onerror=null})
+ }
+ function fail(i){
+  drop(i)
+  if(!visible(i)){
+   // 预读错误不会锁死图片。滑到屏幕内再从原始文件读取。
+   forget(i);errors.set(i,{prefetch:true})
+   return
+  }
+  const count=(errors.get(i)?.count||0)+1
+  forget(i)
+  const state={count}
+  errors.set(i,state)
+  recoverUntil=performance.now()+1800
+  clearTimeout(wake);wake=setTimeout(schedule,1850)
+  // 临时出错先降低负载，仅为当前屏幕读取。
+  for(const [k] of live)if(!visible(k))drop(k)
+  if(count<=2){
+   state.timer=setTimeout(()=>{
+    state.timer=0
+    if(!disposed&&errors.get(i)===state)schedule()
+   },count===1?220:850)
+   return
+  }
+  const btn=state.btn=document.createElement('button')
   btn.className='retry';btn.textContent='第 '+(i+1)+' 张读取失败 · 重试'
-  btn.onclick=()=>{broken.delete(i);btn.remove();schedule()}
+  btn.onclick=()=>{
+   if(disposed||errors.get(i)!==state)return
+   forget(i);tools();schedule()
+  }
   images[i].el.after(btn)
  }
  async function load(node){
-  const {asset,ctrl,i,el}=node
+  const {asset,ctrl,i}=node
   const t=performance.now()
   try{
-   if(!node.blob)node.blob=asset.blob||await (asset.fromDraft?asset.fromDraft(ctrl.signal):readPhoto(asset,ctrl.signal))
-   if(!shown(node)||plan.get(i)!==2)return
-   await display(node)
+   const retries=errors.get(i)?.count||0
+   if(!node.blob){
+    const data=asset.blob||await bounded(node,()=>asset.fromDraft?asset.fromDraft(ctrl.signal):readPhoto(asset,ctrl.signal,retries>0),18000)
+    if(!shown(node))return
+    node.blob=data
+   }
+   if(plan.get(i)!==2)return
+   // 仅在可见小图重试时改用数据地址，减轻 Safari 频繁撤销 Blob 地址的影响。
+   let inline
+   if(retries&&node.blob.size<=6*MiB&&visible(i)){
+    inline=await bounded(node,()=>fileRead(node.blob,ctrl.signal,true),8000)
+    if(!shown(node)||plan.get(i)!==2)return
+   }
+   await bounded(node,()=>display(node,inline),12000)
    if(!shown(node))return
-   // 已经取得完整图片，向浏览器提示解码即可。动画的 decode() 可能很慢，不能占满读取队列。
-   if(el.decode&&!still)el.decode().catch(()=>{})
    if(plan.get(i)!==2){unload(node);return}
    if(still&&asset.type==='image/gif')freeze(node)
+   forget(i)
    if(performance.now()-t>530)slow=Math.min(4,slow+1)
    else slow=Math.max(0,slow-.25)
-  }catch(e){if(shown(node))failure(i)}
-  finally{
+  }catch(e){
+   if(shown(node))fail(i)
+  }finally{
    node.busy=false;inFlight--
    pump()
   }
  }
  function pump(){
-  while(!disposed&&inFlight<2&&jobs.length){
-   const i=jobs.shift(),target=plan.get(i)
-   if(!target||broken.has(i))continue
+  const recovering=performance.now()<recoverUntil
+  while(!disposed&&inFlight<(recovering?1:2)&&jobs.length){
+   const i=jobs.shift(),target=plan.get(i),error=errors.get(i)
+   if(!target||error?.timer||error?.btn||error?.prefetch)continue
+   if(!visible(i)&&(fast||recovering)&&!live.get(i)?.blob)continue
    let node=live.get(i)
    if(!node){
     node={i,...images[i],ctrl:new AbortController()}
     live.set(i,node)
    }
-   if(node.busy||node.url||node.canvas||(target===1&&node.blob))continue
+   if(node.busy||node.el.hasAttribute('src')||node.canvas||(target===1&&node.blob))continue
    node.busy=true;inFlight++
    load(node)
   }
  }
- // 2 = 交给浏览器显示并解码，1 = 仅准备二进制，0 = 释放。上限按图片尺寸估算，不假定能读取设备剩余内存。
+ // 2 交给浏览器显示，1 只准备压缩数据，0 释放。
  function update(first,last,dir,speed){
-  plan=new Map()
-  if(disposed||document.hidden||!images.length){jobs=[];for(const i of live.keys())drop(i);return}
+  plan=new Map();start=first;end=last
+  if(disposed||document.hidden||!images.length){
+   jobs=[];for(const i of live.keys())drop(i)
+   for(const i of errors.keys())forget(i)
+   return
+  }
+  for(const [i,e] of errors){
+   if(visible(i)?e.prefetch:!e.prefetch)forget(i)
+  }
   const range=prefs.mode||prefs.custom
-  const fast=speed>1.2,boost=dir?(fast?Math.ceil(range*.8):Math.ceil(range*.4)):0
+  fast=speed>1.2
+  const boost=dir?(fast?Math.ceil(range*.8):Math.ceil(range*.4)):0
   const ahead=range+boost,behind=Math.max(1,range-Math.floor(boost/2))
   const before=dir>0?behind:ahead,after=dir<0?behind:ahead
   const cap=range<=2?58:range<=6?138:220
   let budget=cap/(1+slow*.24)
-  const estimate=(a,d)=>a.size/MiB+(d===2?a.width*a.height*(a.type==='image/gif'&&!still?13:5)/MiB:0)
-  function want(i,mode,visible=false){
-   if(i<0||i>=images.length||broken.has(i))return
+  const estimate=(a,d)=>a.size/MiB+(d===2?a.width*a.height*(a.type==='image/gif'&&!still?17:5)/MiB:0)
+  const recovering=performance.now()<recoverUntil
+  function want(i,mode,onscreen=false){
+   if(i<0||i>=images.length)return
    const a=images[i].asset
-   if(!visible&&mode===2&&estimate(a,2)>budget)mode=1
+   if(!onscreen){
+    if(recovering||errors.has(i))return
+    // 快速扫过时沿用已准备好的资源，暂停新预读，等滚动放慢后才补齐。
+    if(fast&&!live.has(i))return
+    if(mode===2&&estimate(a,2)>budget)mode=1
+    if(fast&&mode===2&&!live.get(i)?.el.hasAttribute('src')&&!live.get(i)?.canvas)mode=1
+   }
    const cost=estimate(a,mode)
-   if(!visible&&cost>budget)return
+   if(!onscreen&&cost>budget)return
    plan.set(i,mode);budget-=cost
   }
   for(let i=first;i<=last;i++)want(i,2,true)
@@ -951,26 +1086,36 @@ function makePlayer(images){
    if(!plan.has(i)){drop(i);continue}
    const gif=node.asset.type==='image/gif'
    if(node.busy)continue
-   if(plan.get(i)===1){if(node.url||node.canvas)unload(node)}
+   if(plan.get(i)===1){if(node.el.hasAttribute('src')||node.canvas)unload(node)}
    else if(!still&&node.canvas)unload(node)
-   else if(still&&gif&&node.url){
-    try{freeze(node)}catch{failure(i)}
+   else if(still&&gif&&node.el.hasAttribute('src')){
+    try{freeze(node)}catch{fail(i)}
    }
   }
   jobs=[...plan.keys()]
-  // 当前位置优先。快速跳转时取消远处的准备任务，不排队解码经过的每一幅图。
-  if(inFlight>=2&&jobs.slice(0,Math.max(0,last-first+1)).some(i=>!live.get(i)?.url&&!live.get(i)?.canvas&&!live.get(i)?.busy)){
-   const distant=[...live.values()].filter(n=>n.busy&&(n.i<first||n.i>last))
+  if(inFlight>=2&&jobs.some(i=>visible(i)&&!live.has(i)&&!errors.has(i))){
+   const distant=[...live.values()].filter(n=>n.busy&&!visible(n.i))
    distant.sort((a,b)=>Math.abs(b.i-first)-Math.abs(a.i-first))
    if(distant.length)drop(distant[0].i)
   }
   pump()
  }
  function stop(){
-  disposed=true;jobs=[]
+  disposed=true;jobs=[];clearTimeout(wake)
   for(const i of live.keys())drop(i)
+  for(const i of errors.keys())forget(i)
  }
  return {update,stop}
+}
+// 保留文件、排版、进度、暂停和预加载设置，取消过期任务并重读当前位置。
+function refreshPhotos(){
+ if(!book||!images.length)return
+ player.stop()
+ player=makePlayer(images)
+ speed=0;direction=0
+ tools()
+ paint()
+ toast('正在原地刷新图片',1400)
 }
 let player,images=[],sheets=[],blocks=[],focusIndex=0,still=false,immersive=false
 let lastTop=0,lastTime=0,direction=0,speed=0,frame=0,idle,saveTimer,ratio=0,pinned=null
@@ -1041,6 +1186,7 @@ function savePlace(){
  remember('books',[...marks.values()].sort((a,b)=>b.when-a.when).slice(0,36))
 }
 function refreshPlay(){
+ $('[data-act=refresh]').hidden=!images.length
  const btn=$('[data-act=play]')
  btn.hidden=!images.some(x=>x.asset.type==='image/gif')
  glyph(btn,still?'play':'pause',still?'播放 GIF':'暂停 GIF')
@@ -1107,12 +1253,14 @@ function settings(){
  '<label class="check">夜间模式<input id="night" type="checkbox" '+(prefs.dark?'checked':'')+'></label>'+
  '<label class="check">记住最近阅读<input id="keep" type="checkbox" '+(prefs.history?'checked':'')+'></label>'+
  '<p>本机最多记住 36 条书名和进度，不保存作品文件。关闭后停止记录新的进度，已有记录保留。</p>'+
+ (book?.sources&&images.length?'<details><summary>图片仍然读不到？</summary><p>先试顶部的「刷新图片」。若系统已收回文件权限，可重选原 HTML 并保留当前位置。多章连读时请一起选中原来的所有章节。</p><button class="outline wide" data-act="reconnect">重新连接原文件</button></details>':'')+
  '<button class="solid wide foot" data-act="close">完成</button>')
 }
 function help(){
  show('使用帮助','<h3>打开作品</h3><p>选择图文编辑器导出的 HTML 原文件，支持旧版、兼容版、按需播放版和合并版。Mac 也可以把文件拖到书架。</p>'+
  '<h3>多章连读</h3><p>按文件名的数字排序。用上下箭头调整章节，点「开始阅读」。关掉网页后，请按相同顺序重新选择这些文件。</p>'+
  '<h3>阅读时</h3><p>轻点正文收起或显示工具栏。底部可以拖动进度、翻图，点数字直接跳转。暂停 GIF 时显示静帧，恢复时可能从头播放。</p>'+
+ '<h3>图片没有显示</h3><p>轻点正文，点顶部的圆形箭头「刷新图片」。它会保留文件和位置，优先重读当前画面。单张图片可点图中「重试」。</p>'+
  '<h3>本地与离线</h3><p>文件只在设备上读取。关闭网页后再次阅读，请重新选择原文件。请先把云盘里的作品下载到本机。</p>'+
  '<p>iPad 请用 Safari 打开发布的查看器，在图文空间首页确认「可离线使用」，再收藏或添加到主屏幕。若网页缓存被系统清理，需联网重新打开查看器。</p>'+
  '<button class="solid wide" data-act="close">知道了</button>')
@@ -1179,6 +1327,8 @@ function perform(a){
  case 'add':pick(true);break
  case 'read':openBooks(chapters);break
  case 'back':leave();break
+ case 'refresh':refreshPhotos();break
+ case 'reconnect':dismiss();reconnect.click();break
  case 'play':still=!still;refreshPlay();schedule();toast(still?'已切换为静帧':'动图已重新播放',1400);break
  case 'expand':toggleFull();break
  case 'toc':directory();break
@@ -1338,7 +1488,7 @@ if(!requested.has('draft')&&requested.has('recent')){
    if(stopped||typeof photo!=='string'||!/^[0-9a-f]{32}$/.test(photo))throw Error('图片不可用')
    try{return await query(db,'media',photo)}
    catch(e){
-    if(stopped||!['InvalidStateError','UnknownError','AbortError'].includes(e?.name))throw e
+    if(stopped||!['InvalidStateError','UnknownError','AbortError','TimeoutError'].includes(e?.name))throw e
     // Safari 挂起并恢复前台后，数据库连接可能失效。
     if(!reconnecting)reconnecting=existing().then(next=>{
      if(!next||stopped){next?.close();throw Error('草稿库连接中断')}

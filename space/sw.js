@@ -2,8 +2,8 @@
 // 构建时由 stamp.py 填入固定资源的 SRI 摘要，触发浏览器识别新版。
 const signatures = {
   "index.html": "sha256-d0qKMK/YWl40HkTEs284gLkK5gQANR6/GupdDhperYk=",
-  "editor.html": "sha256-ucTrD1NKm++zgHoPg1VqBcCtJsSefFjvwcyFgcZD4DI=",
-  "reader.html": "sha256-c10UcnNFyQDrK5PVS4FbleEYleHOajAztP89Nkuo5d0=",
+  "editor.html": "sha256-hOoqB50JwboMT1GXTu631RJgGRawyfdbaiw/xfXQ38k=",
+  "reader.html": "sha256-Nf/ubUQHTk55EWI7KUUur2+pqM4iu33k9n4TKSWfkFM=",
   "rescue.html": "sha256-poUfNNAJHIpfXq0Jr009WpXaF3g68F9HSNxwNwO+i8g=",
   "icon.png": "sha256-QpmKM06gxK4Rlw1p2xPA6NWfnrN9e+8KRp8O73f7yAI=",
   "app.webmanifest": "sha256-zYVmxhRWIqQ9VybQJKXcg3pZmcKusL1WYMNSEhfD540="
